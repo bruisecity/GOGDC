@@ -1,0 +1,84 @@
+# HANDOFF — GOGDC 项目交接说明
+
+> 更新时间：2026-12-06。面向后续接手的开发者 / agent：一页看懂当前状态、下一步、坑与卡点。
+> 排期与验收依据：课题技术设计文档（飞书云文档《Geodata（GOGDC）平台轻量技术设计框架与垂直切片排期》，课题内部文档，不在本仓库）；各周工程细节见 `docs/W1..W7` 文档。
+
+## 一、项目一句话
+
+全球开放地理空间数据收储平台（课题 2025YFE02115）：多源开放数据采集（USGS/ESA/GBIF）→ 汇聚节点落地 → 安全检测 → pgSTAC 编目 → 热/温/冷分级存储 → 门户检索下载 + 数据中台八面板管理。8 周排期（2026-11-23 起，2027-01-15 收口），W3/W7/W8 为对外汇报里程碑。
+
+## 二、当前状态（截至 2026-12-06）
+
+- **W1–W7 全部交付完成**，实际进度大幅超前于设计文档排期日历（W7 排期在 2027-01-04–01-08，实际 2026-11-26 已收口且 CI 绿）。
+- 远端 `main` 最新提交 `d6b88c0`，CI 三 job（backend / frontend / migrate-smoke）全绿。
+- 测试基线：后端 273 passed / 6 skipped；前端 7 项单测 + vite build 通过。
+- 仓库无未推送改动；`.gitignore` 已覆盖 `backend/var/`、`frontend/dist/` 运行产物。
+
+## 三、已完成内容（按周）
+
+| 周 | 交付 | 关键证据 |
+| --- | --- | --- |
+| W1 | 仓库骨架、FastAPI 基座、docker-compose（pgstac/redis/minio）、三 job CI | `/healthz` 探活；Hello 接口可部署 |
+| W2 | 数据层基座：Alembic 迁移、RBAC（5 角色×8 资源）、认证、USGS 单源采集上半程 | STAC API 空响应可查；登录鉴权可用 |
+| W3 | 切片 0 下半程：pgSTAC 编目、`/stac/v1` 目录检索、下载链路 | 一条 USGS 数据从采集到可检索可下载（端到端闭环） |
+| W4 | 安全检测流水线（四类规则）、隔离区（处置五步状态机）、审计日志、门户前端（React+Vite） | 不合格数据进隔离区；审计可查 |
+| W5 | 热/温/冷存储分层、生命周期迁移、容量水位告警（webhook 多路送达+重试）、Ceph RGW 联调 | 水位告警可达；3-2-1 备份演练预案 |
+| W6 | 多源扩展（ESA/GBIF）、Celery beat 周期派发、cron+限流时段、失败四分类、源健康度 | 多源并行采集稳定运行 |
+| W7 | 中台前四面板接真实 `/api/console/*`、压测、备份恢复演练 CI 门禁 | P95 39.84ms / 下载并发 16 / 演练 PASS；详见 `docs/W7-CONSOLE-PERF-BACKUP.md` |
+
+**W7 之外的补充交付**（应用户评论追加）：
+
+- `deploy/`：部署指南 README + 一键编排 `deploy.sh`（infra→migrate→bootstrap→app→verify）+ 生产环境变量样例 `env.prod.example`。
+- `deploy/healthcheck.sh` + `healthcheck.crontab`：部署环境每日健康巡检（12 项）与故障告警，告警通道复用 W5 的 `ALERT_WEBHOOK_*` 语义（多路、逐路指数退避重试、2xx 成功、未配置仅日志兜底）。
+- 采集调度流程已沉淀为可复用技能（multigeodata-harvest-dispatch，agent 侧资产，不在仓库）。
+
+## 四、下一步计划
+
+**W8（设计文档排期 2027-01-11–01/15）——最后一个交付周**：
+
+1. 中台八面板接完：编目 / 存储 / 权限审计 / 系统设置四面板接真实 API，替换剩余 DEMO 数据路径（前四面板 W7 已完成）。
+2. 权限审计面板筛选与表格真实联动（设计稿遗留任务）。
+3. 安全基线核查 8 项做成定时任务，核查结果入中台面板。
+4. 文档补齐 + 验收演示 → 转试运行。
+5. 验收标准：八面板无演示标注残留；权限审计筛选真实联动；验收演示通过。
+
+**W8 之前建议先处理的验证欠账**（不在排期里但影响验收成色）：
+
+- 压测数字（P95 39.84ms、并发 16）是 SQLite+LocalBlobStore 本地口径，只验证 API 层时延预算；**千万级 pgSTAC（设计口径 8,327,144 条 / 1,536 TB）下的 P95 < 1 秒需在真实规模环境复测**。
+- `deploy.sh` 与 `healthcheck.sh` 只做过 `bash -n` + 桩环境端到端（13/13 断言），**未在真实 docker 栈首跑**；首次部署时建议完整走一遍并记录差异。
+- compose 内 pgstac 镜像当前用 `latest`，生产前按 `deploy/README.md` 第 4 节锁定具体小版本 tag。
+
+## 五、踩过的坑（按严重度）
+
+1. **pgstac 镜像 search_path 劫持（W7 发现并根治的存量缺陷，最重要）**：`ghcr.io/stac-utils/pgstac` 把数据库级 `search_path` 设为 `pgstac, public`，W2 起 Alembic 全部未限定 schema 的 DDL 静默落进 pgstac schema，旧 CI 检查被 postgis 的 `spatial_ref_sys`（public 里的扩展成员表）掩护而漏报。修复三层：迁移内 `SET search_path TO public` + `migrations/env.py` 的 `connect_args={"options":"-csearch_path=public"}`（**不能写进 DATABASE_URL**，`%` 编码触发 psycopg conninfo 插值错误）+ CI 防回归门禁（`public.role` 存在性断言）。**教训：凡第三方 PG 镜像先查其 ALTER DATABASE search_path；schema 归属要有显式断言。**
+2. **备份演练口径（迭代 4 版才绿）**：`--schema=public` 全量 pg_dump 会带出 `CREATE SCHEMA public`（恢复冲突①）和 pgstac 在 public 的辅助函数 `pgstac_admin_owns`（恢复冲突②）；最终改为**业务表白名单 dump**（`--table=public.<t>` 逐一列举，与「灾难只删业务表」同口径）。业务表定义：public 下非 pg_depend `deptype='e'` 的普通表。
+3. **沙箱 git push 不稳**：git-over-HTTPS 经开发代理频繁 502/TLS 断连；改用 GitHub Git Data API（建 tree→commit→PATCH ref）推送并逐 blob 校验。注意：这是**开发沙箱代理环境特有**问题，正常网络下 `git push` 无碍。另外 `git fetch` 失败时 `origin/main` 是 stale ref，此时 `git reset --hard origin/main` 会把分支砸回旧位置——fetch 失败就别 reset，先经 API 确认远端真实 HEAD。
+4. **SQLite 压测并发**：FastAPI 多线程共享 StaticPool 单连接会报 `database is locked` / `cannot start a transaction within a transaction`；文件库要 `pool_size+max_overflow`、`check_same_thread=False`、WAL、`busy_timeout`。
+5. **bash `set -u` 空数组**：`"${arr[@]:-}"` 会产生一个空字符串参数；用 `${arr[@]+"${arr[@]}"}`。另一坑：`${var:-"a b c"}` 的引号被保留不分词，需先赋值再无引号展开。
+6. **后台进程**：沙箱内 nohup 后台进程会阻塞命令直到超时，须用「启动→探活→测→杀」一次性脚本模式；`pkill -f <脚本名>` 会匹配到自身 shell 命令行误杀会话。
+7. **中文文件写坏**：某些文件写入工具会损坏 UTF-8 中文，写仓库文件统一用 `python3 + io.open(..., encoding="utf-8")`。
+
+## 六、当前卡点与未决问题
+
+**无硬阻塞**——W1–W7 交付闭环、CI 绿。以下为未决项（含设计文档登记的风险项）：
+
+1. 压测真实规模复测（见第四节验证欠账，需真实 pgSTAC 数据量环境）。
+2. `deploy.sh` / `healthcheck.sh` 真实 docker 栈首跑未做（沙箱无 docker）。
+3. 汇聚节点部署形态：4 个承担单位节点的网络环境（公网出口、防火墙策略）未确认——设计文档 W1 否决项，实际未闭环，直接影响代理通信方案与节点心跳真实性。
+4. 数据源凭证与配额：USGS / ESA / GBIF 账号配额与使用条款未逐一确认，影响 W6 多源放量口径。
+5. 安全检测规则误报率：W4 只保证流程闭环，规则精调按设计文档列入试运行期。
+6. GitHub 推送令牌由用户个人持有并按需轮换，未入仓库（也不要写入任何文档）；沙箱内推送优先走 Git Data API。
+
+## 七、交接须知（常用操作）
+
+```bash
+bash scripts/ci-local.sh                                  # 本地 CI 等价（装依赖+编译检查+全量测试）
+docker compose up -d db redis && cd backend && DATABASE_URL=postgresql+psycopg://postgres:geodata@localhost:5432/geodata alembic upgrade head
+bash deploy/deploy.sh                                      # 全流程一键部署（详见 deploy/README.md）
+bash deploy/healthcheck.sh                                 # 手动巡检；每日调度见 deploy/healthcheck.crontab
+bash backend/scripts/backup/backup_restore_drill.sh "postgresql://postgres:geodata@localhost:5432/geodata"   # 备份恢复演练
+```
+
+- schema 一律经 Alembic 迁移落库，**禁止 psql 手工灌 DDL**（search_path 已三层锁定，手工 DDL 是唯一可能再走样的入口）。
+- 压测：`backend/scripts/dev_seed.py` + `dev_server.py` + `loadtest.py`（口径与限制见 `docs/W7-CONSOLE-PERF-BACKUP.md`）。
+- 升级流程：先 `bash deploy/deploy.sh migrate`（幂等）再滚动重启 api/worker/beat/portal；四个应用服务必须同版本发布（beat 与 worker 的周期任务签名要求一致）。
