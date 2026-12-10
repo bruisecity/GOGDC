@@ -33,10 +33,13 @@ from ...services.usgs import HarvestItem
 
 
 class HTTPXTransport:
-    """httpx 传输实现：worker 侧注入各源适配器（三源共用同一传输契约）。"""
+    """httpx 传输实现：worker 侧注入各源适配器（三源共用同一传输契约）。
 
-    def request(self, method: str, url: str, params: dict):
-        resp = httpx.request(method, url, params=params, timeout=30.0)
+    P1-4：支持可选 `headers`，供认证插件注入凭证；无头时保持三参调用兼容。
+    """
+
+    def request(self, method: str, url: str, params: dict, headers: dict | None = None):
+        resp = httpx.request(method, url, params=params, headers=headers, timeout=30.0)
         try:
             return resp.status_code, resp.json()
         except ValueError:
@@ -50,12 +53,21 @@ def download_payload(item: HarvestItem) -> bytes:
     return resp.content
 
 
-def adapter_for(code: str, transport=None, *, base_url: str | None = None):
-    """按源编码构造适配器；base_url 取自库内 data_source 配置（可为空回落默认）。"""
-    kwargs = {}
-    if base_url:
-        kwargs["base_url"] = base_url
-    return build_adapter(code, transport or HTTPXTransport(), **kwargs)
+def adapter_for(
+    code: str,
+    transport=None,
+    *,
+    base_url: str | None = None,
+    credential_ref: str | None = None,
+):
+    """按源编码构造适配器；base_url / credential_ref 取自库内 data_source 配置。
+
+    P1-4：credential_ref 只传环境变量名，凭证值不进库、不进代码。
+    """
+    kwargs = {"base_url": base_url, "credential_ref": credential_ref}
+    return build_adapter(
+        code, transport or HTTPXTransport(), **{k: v for k, v in kwargs.items() if v}
+    )
 
 
 def _run_source_harvest(task_id: int, max_items: int = 10) -> dict:
@@ -70,7 +82,11 @@ def _run_source_harvest(task_id: int, max_items: int = 10) -> dict:
             return {"task_id": task_id, "outcome": "missing", "items": 0}
         source = db.get(DataSource, task.data_source_id)
         code = source.code if source else "usgs"
-        client = adapter_for(code, base_url=(source.base_url if source else None))
+        client = adapter_for(
+            code,
+            base_url=(source.base_url if source else None),
+            credential_ref=(source.credential_ref if source else None),
+        )
 
         category = (
             db.query(DatasetCategory)

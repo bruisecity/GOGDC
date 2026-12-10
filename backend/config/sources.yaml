@@ -1,0 +1,137 @@
+# 数据源注册表（P1-3）：增删源 / 调优先级 / 改映射只动本文件，不改代码。
+#
+# 字段说明：
+#   protocol   querystring（查询字符串系）| odata（OData 系）| api（自定义 API 系）
+#   enabled    在役开关；false 的源不进调度（data_source 行仍可保留）
+#   priority   调度优先级，数字越大越先跑，同优先级按编码排序
+#   base_url   请求入口前缀（库内 data_source.base_url 若已配置则覆盖本项）
+#   endpoint   请求路径
+#   auth       认证插件声明：none / bearer / api_key；token_env 只写环境变量名，
+#              data_source.credential_ref 亦可覆盖（凭证不入库）
+#   options    协议族形参与上限，见各源注释
+#   mapping    P0-1 声明式映射：items 为条目数组路径；fields/extra 的值为
+#              「路径字符串」或「{path, transform, args, required, default, const,
+#              index_fallback}」对象；多候选路径用 | 分隔
+#
+# 新增同族数据源示例（无需写 Python 代码）：
+#   worldpop:
+#     name: WorldPop 人口栅格
+#     protocol: odata
+#     enabled: true
+#     priority: 5
+#     base_url: https://example.org
+#     endpoint: /odata/v1/Products
+#     auth: {type: bearer, token_env: WORLDPOP_TOKEN}
+#     options: {collection: POP, filter: "Collection/Name eq '{collection}'", top_cap: 50}
+#     mapping:
+#       items: value
+#       fields:
+#         id: {path: Id, required: true}
+#         title: {path: Name, required: true}
+#         url: {transform: url_template, args: {template: "https://example.org/odata/v1/Products({id})/$value"}}
+#       extra: {}
+version: 1
+
+sources:
+  usgs:
+    name: 美国地质调查局 TNM
+    description: Api 系特例：参数集由源站自定义（datasets/outputFormat/max），单页返回
+    protocol: api
+    adapter: app.services.sources.usgs_adapter:USGSAdapter
+    enabled: true
+    priority: 30
+    base_url: https://apps.nationalmap.gov
+    endpoint: /tnmaccess/api/products
+    auth: {type: none}
+    options:
+      page_size_param: max
+      page_size_cap: 500
+      max_pages: 1
+      params:
+        datasets: National Elevation Dataset (NED) 1/3 arc-second
+        outputFormat: JSON
+    mapping:
+      items: products
+      fields:
+        id: {path: "id|sourceId", index_fallback: true}
+        title: {path: "title|name", default: ""}
+        url: {path: "downloadURL|downloadUrl|sourceUri", required: true}
+        size_bytes: {path: sizeInBytes}
+        format: {path: format}
+        bbox: {path: boundingBox, transform: bbox_list}
+      extra: {}
+
+  gbif:
+    name: 全球生物多样性信息网络
+    description: QueryString 系：limit 分页 + offset 翻页，endOfRecords 终止
+    protocol: querystring
+    adapter: app.services.sources.gbif:GBIFAdapter
+    enabled: true
+    priority: 20
+    base_url: https://api.gbif.org
+    endpoint: /v1/occurrence/search
+    auth: {type: none}
+    options:
+      page_size_param: limit
+      page_size_cap: 300
+      max_pages: 1
+      params:
+        hasCoordinate: "true"
+      pagination:
+        offset_param: offset
+        done_path: endOfRecords
+        done_value: true
+    mapping:
+      items: results
+      fields:
+        id: {path: "key|gbifID|gbifId", required: true, transform: str}
+        title: {path: "scientificName|acceptedScientificName", default: ""}
+        url:
+          path: references
+          transform: url_template
+          args: {template: "https://www.gbif.org/occurrence/{id}"}
+        format: {const: JSON}
+        bbox:
+          transform: bbox_from_lonlat
+          args: {lon_path: decimalLongitude, lat_path: decimalLatitude, delta: 0.0001}
+      extra:
+        scientific_name: {path: scientificName}
+        license: {path: license}
+        basis_of_record: {path: basisOfRecord}
+        country: {path: country}
+        year: {path: year}
+
+  esa:
+    name: 欧空局哥白尼数据空间
+    description: OData 系：$top/$filter/$orderby，@odata.nextLink 翻页；P0-1 试点源
+    protocol: odata
+    adapter: app.services.sources.esa:ESAAdapter
+    enabled: true
+    priority: 10
+    base_url: https://catalogue.dataspace.copernicus.eu
+    endpoint: /odata/v1/Products
+    auth: {type: none}
+    options:
+      collection: SENTINEL-2
+      orderby: ContentDate/Start desc
+      filter: "Collection/Name eq '{collection}'"
+      page_size_cap: 100
+      max_pages: 1
+    mapping:
+      items: value
+      fields:
+        id: {path: Id, required: true}
+        title: {path: Name, required: true}
+        url:
+          transform: url_template
+          args: {template: "https://catalogue.dataspace.copernicus.eu/odata/v1/Products({id})/$value"}
+        size_bytes: {path: ContentLength, transform: int_or_none}
+        format: {transform: sentinel_platform, args: {path: Name}}
+        bbox: {path: GeoFootprint, transform: bbox_from_polygon}
+      extra:
+        s3_path: {path: S3Path}
+        online: {path: Online}
+        checksum_blake3:
+          path: Checksum
+          transform: pick_list_value
+          args: {key_field: Algorithm, key_value: BLAKE3, value_field: Value}

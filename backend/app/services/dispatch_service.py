@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 from ..models import AuditLog, DataSource, HarvestTask
 from .cron_policy import CronPolicyError, is_due, normalized_last_run_at, utc_now
 from .harvest_service import HarvestRunResult, apply_harvest_outcome
-from .sources import ACTIVE_SOURCES
+from .sources import ACTIVE_SOURCES, source_priority
 from .usgs import FAILURE_CLASSES, HarvestError, HarvestItem
 
 
@@ -95,7 +95,10 @@ def record_health(
 
 
 def due_tasks(db: Session, *, now: datetime | None = None) -> list[HarvestTask]:
-    """筛出本轮到期的采集任务：状态 idle、属在役源、cron 到点、在限流时段内。"""
+    """筛出本轮到期的采集任务：状态 idle、属在役源、cron 到点、在限流时段内。
+
+    P1-3：调度顺序按源注册表优先级（数字大者先跑，同优先级按任务 id 稳定）。
+    """
     stamp = now or utc_now()
     rows = (
         db.query(HarvestTask)
@@ -103,7 +106,7 @@ def due_tasks(db: Session, *, now: datetime | None = None) -> list[HarvestTask]:
         .order_by(HarvestTask.id)
         .all()
     )
-    out: list[HarvestTask] = []
+    out: list[tuple[int, int, HarvestTask]] = []
     for task in rows:
         source = db.get(DataSource, task.data_source_id)
         if source is None or source.code not in ACTIVE_SOURCES:
@@ -115,11 +118,12 @@ def due_tasks(db: Session, *, now: datetime | None = None) -> list[HarvestTask]:
                 stamp,
                 time_window=task.time_window or "",
             ):
-                out.append(task)
+                out.append((-source_priority(source.code), task.id, task))
         except CronPolicyError:
             # 表达式写错不应拖垮整轮调度：跳过该任务，由控制台修正后自然恢复
             continue
-    return out
+    out.sort(key=lambda row: (row[0], row[1]))
+    return [task for _, _, task in out]
 
 
 def _fetch_one(

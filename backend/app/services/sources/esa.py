@@ -1,142 +1,61 @@
-"""ESA 采集适配器（W6 切片：Copernicus Data Space OData Products）。
+"""ESA 采集适配器（OData 系，P0-1 试点）：适配器只留协议钩子。
+
+迁移口径（P0-1b）：
+- 原先手写的响应解析（Id/Name/ContentLength/GeoFootprint 外接矩形/BLAKE3
+  校验和/产品平台归一）全部迁入 `config/sources.yaml` 的声明式映射；
+- 本类只保留「本源特有的请求形参」——集合过滤与排序已在注册表 options 里，
+  代码层面不再有字段分支；失败分类、翻页、认证注入由 `ODataProtocol` 基类负责；
+- `_bbox_from_geo_footprint` / `_product_format` 保留为薄封装，避免 W6 既有
+  引用与测试失效（内部改走 transform 注册表）。
 
 契约核实自公开 API（2026-11 实测）：
 GET /odata/v1/Products?$filter=Collection/Name eq 'SENTINEL-2'
     &$top=N&$orderby=ContentDate/Start desc
-→ {"value": [{Id, Name, S3Path, ContentLength, ContentDate:{Start,End},
-              Online, GeoFootprint:{type:'Polygon',coordinates:[[[lon,lat],...]]},
-              Checksum:[{Value,Algorithm}], ...}]}
-
-落盘映射：
-- id      = Id（GUID，稳定）
-- url     = https://catalogue.dataspace.copernicus.eu/odata/v1/Products({Id})/$value
-            （官方产品下载入口）
-- format  = 产品类型（Name 前缀归一，如 SENTINEL-2 / SENTINEL-1）；缺省 "SAFE"
-- size    = ContentLength（字节）
-- bbox    = GeoFootprint 多边形外接矩形 [west, south, east, north]
+→ {"value": [{Id, Name, S3Path, ContentLength, ContentDate, Online,
+              GeoFootprint, Checksum:[{Value,Algorithm}], ...}]}
 """
 from __future__ import annotations
 
-from ..usgs import HarvestError, HarvestItem, classify_http_status
+from .mapping import bbox_from_polygon as _bbox_transform
+from .mapping import sentinel_platform as _platform_transform
+from .mapping import TransformContext
+from .protocols import ODataProtocol
 
-DOWNLOAD_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products({id})/$value"
+
+class ESAAdapter(ODataProtocol):
+    code = "esa"
+
+    def __init__(self, transport, *, spec, base_url=None, auth=None, **overrides):
+        top_cap = overrides.pop("top_cap", None)
+        super().__init__(
+            transport, spec=spec, base_url=base_url, auth=auth, **overrides
+        )
+        if top_cap is not None:
+            self.options["page_size_cap"] = top_cap
 
 
 def _bbox_from_geo_footprint(fp) -> list | None:
-    """GeoFootprint(GeoJSON Polygon) → WGS84 外接矩形。"""
-    if not isinstance(fp, dict) or fp.get("type") != "Polygon":
-        return None
-    rings = fp.get("coordinates")
-    if not isinstance(rings, (list, tuple)) or not rings:
-        return None
-    points = rings[0]
-    if not isinstance(points, (list, tuple)) or len(points) < 3:
-        return None
-    lons, lats = [], []
-    for pt in points:
-        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-            return None
-        lon, lat = pt[0], pt[1]
-        if not isinstance(lon, (int, float)) or not isinstance(lat, (int, float)):
-            return None
-        lons.append(float(lon))
-        lats.append(float(lat))
-    west, east, south, north = min(lons), max(lons), min(lats), max(lats)
-    if not (-180 <= west <= east <= 180 and -90 <= south <= north <= 90):
-        return None
-    return [west, south, east, north]
+    """GeoFootprint(GeoJSON Polygon) → WGS84 外接矩形（薄封装，语义同 W6）。"""
+    return _bbox_transform(fp, _standalone_context("bbox"))
 
 
 def _product_format(name: str) -> str:
-    if not name:
-        return "SAFE"
-    head = name.split("_", 1)[0].upper()
-    if head.startswith("S1"):
-        return "SENTINEL-1"
-    if head.startswith("S2"):
-        return "SENTINEL-2"
-    if head.startswith("S3"):
-        return "SENTINEL-3"
-    return "SAFE"
+    """产品名 → 平台标识（SENTINEL-1/2/3，未命中 SAFE）。"""
+    return _platform_transform(
+        name, _standalone_context("format", entry={"Name": name}, path="Name")
+    )
 
 
-class ESAAdapter:
-    code = "esa"
-
-    def __init__(
-        self,
-        transport,
-        base_url: str = "https://catalogue.dataspace.copernicus.eu",
-        collection: str = "SENTINEL-2",
-        top_cap: int = 100,
-    ) -> None:
-        self._transport = transport
-        self._base_url = base_url.rstrip("/")
-        self._collection = collection
-        self._top_cap = top_cap
-
-    def fetch_items(self, max_items: int = 10) -> list[HarvestItem]:
-        top = max(1, min(max_items, self._top_cap))
-        params = {
-            "$filter": f"Collection/Name eq '{self._collection}'",
-            "$top": top,
-            "$orderby": "ContentDate/Start desc",
-        }
-        try:
-            status, payload = self._transport.request(
-                "GET", f"{self._base_url}/odata/v1/Products", params
-            )
-        except HarvestError:
-            raise
-        except Exception as exc:
-            raise HarvestError(
-                "连接超时", f"ESA 请求失败: {type(exc).__name__}: {exc}", retryable=True
-            ) from exc
-
-        failure = classify_http_status(status)
-        if failure is not None:
-            raise failure
-
-        if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
-            raise HarvestError(
-                "元数据校验",
-                f"ESA 响应结构不符预期: {type(payload).__name__}",
-                retryable=False,
-            )
-
-        items: list[HarvestItem] = []
-        for i, entry in enumerate(payload["value"]):
-            if not isinstance(entry, dict):
-                raise HarvestError("元数据校验", f"value[{i}] 不是对象", retryable=False)
-            product_id = entry.get("Id")
-            name = entry.get("Name")
-            if not product_id or not name:
-                raise HarvestError(
-                    "元数据校验", f"value[{i}] 缺少 Id/Name", retryable=False
-                )
-            length = entry.get("ContentLength")
-            size = int(length) if isinstance(length, (int, float)) else None
-            checksum = entry.get("Checksum")
-            checksum_value = None
-            if isinstance(checksum, list):
-                for c in checksum:
-                    if isinstance(c, dict) and c.get("Algorithm") == "BLAKE3":
-                        checksum_value = c.get("Value")
-                        break
-            items.append(
-                HarvestItem(
-                    id=str(product_id),
-                    title=str(name),
-                    url=DOWNLOAD_URL.format(id=product_id),
-                    size_bytes=size,
-                    format=_product_format(name),
-                    bbox=_bbox_from_geo_footprint(entry.get("GeoFootprint")),
-                    extra={
-                        "collection": self._collection,
-                        "s3_path": entry.get("S3Path"),
-                        "online": entry.get("Online"),
-                        "checksum_blake3": checksum_value,
-                    },
-                )
-            )
-        return items
+def _standalone_context(
+    field_name: str, *, entry: dict | None = None, path: str = ""
+) -> TransformContext:
+    """给薄封装函数构造最小上下文（不参与真实映射流程）。"""
+    return TransformContext(
+        source="esa",
+        locator="（独立调用）",
+        field_name=field_name,
+        path=path,
+        entry=entry or {},
+        values={},
+        index=0,
+    )

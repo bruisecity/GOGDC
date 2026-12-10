@@ -14,7 +14,10 @@ def test_landing_page():
 def test_collections_empty():
     r = client_get("/stac/v1/collections")
     assert r.status_code == 200
-    assert r.json() == {"collections": [], "links": []}
+    body = r.json()
+    assert body["collections"] == []
+    # P1-5：空目录也保留 self/root 导航链接（标准 STAC 响应的最小要求）
+    assert {link["rel"] for link in body["links"]} >= {"self", "root"}
 
 
 def test_items_empty_feature_collection():

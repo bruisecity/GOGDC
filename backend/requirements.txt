@@ -11,3 +11,5 @@ httpx>=0.27
 celery>=5.3
 redis>=5.2
 alembic>=1.13
+# W8 P1-3 引入：源注册表 backend/config/sources.yaml 的声明式解析
+pyyaml>=6.0

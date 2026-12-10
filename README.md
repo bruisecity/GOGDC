@@ -54,6 +54,7 @@ bash scripts/ci-local.sh          # 本地 CI 等价脚本：装依赖 + 编译�
 ```
 backend/
   app/           # FastAPI 应用（main / config / db / models / domain / worker）
+  config/        # sources.yaml：数据源注册表（增删源/调优先级/改映射只动这里）
   sql/           # 迁移脚本：000 扩展（postgis）、001 核心实体 DDL（pgstac 由镜像内置装载）
   tests/         # pytest（含 schema 一致性门禁）
   scripts/       # ci-local.sh：本地 CI 等价脚本
@@ -66,5 +67,7 @@ docs/            # W1 启动清单等工程文档
 
 - 改 `app/models.py` 或 `sql/001_core_schema.sql` 任一侧，必须同步另一侧（CI 门禁拦截）
 - 状态机与 RBAC 为纯逻辑模块（`app/domain/`），不依赖框架，先测后用
+- 数据源接入：新源优先只写 `backend/config/sources.yaml`（protocol + endpoint + mapping + auth），不写适配器代码
+  （见 `docs/W8-P0-P1-COLLECT-DECLARATIVE.md`；凭证只写环境变量名，不落库不进配置）
 - 数据口径：真实值仅四项（15 类 / 8,327,144 条 / 1,536 TB / 400+），
   其余演示数据必须带 DEMO DATA 标注（沿设计稿口径纪律）

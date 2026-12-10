@@ -120,10 +120,15 @@ def dispatch_run(payload: DispatchRunIn, principal: PrincipalDep, db: SessionDep
         source = (
             db.query(DataSource).filter(DataSource.code == code).one_or_none()
         )
-        base = source.base_url if source else None
         from ..worker.tasks.harvest import HTTPXTransport
 
-        return build_adapter(code, HTTPXTransport(), **({"base_url": base} if base else {}))
+        # P1-4：凭证仅传环境变量名（credential_ref），适配器经认证插件解析
+        return build_adapter(
+            code,
+            HTTPXTransport(),
+            base_url=(source.base_url if source else None),
+            credential_ref=(source.credential_ref if source else None),
+        )
 
     try:
         result = run_dispatch_round(

@@ -1,24 +1,16 @@
-"""USGS 适配器（W6：把既有 USGSTNMClient 纳入多源注册表）。
+"""USGS 适配器（Api 系特例）：参数集自定义，其余交给协议基类。
 
-W2 的 USGSTNMClient 已实现 TNM products 契约与四类失败分类，
-本适配器只做协议对齐（code + fetch_items），不改原客户端行为——
-W2–W5 的调用路径与测试全部保持有效。
+P0-2 口径：USGS 的 `datasets` / `outputFormat` / `max` 形参是源站自定义的，
+不像 QueryString / OData 那样有通用参数族，因此归 `ApiProtocol` 特例：
+- 请求形参与上限来自注册表 `options`（本类不再写死）；
+- 失败分类 / 认证注入 / 映射解析在基类；
+- W2 的 `USGSTNMClient` 保持原样（既有调用路径与测试继续有效），本适配器
+  与它输出同一 HarvestItem 契约（见 tests/test_sources_adapters.py 的对齐用例）。
 """
 from __future__ import annotations
 
-from ..usgs import HarvestItem, USGSTNMClient
+from .protocols import ApiProtocol
 
 
-class USGSAdapter:
+class USGSAdapter(ApiProtocol):
     code = "usgs"
-
-    def __init__(self, transport, *, base_url: str | None = None, datasets: str | None = None) -> None:
-        kwargs = {}
-        if base_url:
-            kwargs["base_url"] = base_url
-        if datasets:
-            kwargs["datasets"] = datasets
-        self._client = USGSTNMClient(transport, **kwargs)
-
-    def fetch_items(self, max_items: int = 10) -> list[HarvestItem]:
-        return self._client.fetch_products(max_items=max_items)
