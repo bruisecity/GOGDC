@@ -49,6 +49,13 @@
 
 ## 2. 首次部署（按序执行；每步有通过判据）
 
+**一键首跑（推荐）**：`deploy/w9-first-run.sh` 把下文 Step 0–6 与发布后验证串成一次执行，逐项打印 `PASS / WARN / SKIP / FAIL`，失败即停并给出手册第 7 节的处置指向；完整日志落在 `var/w9-first-run-<时间戳>.log`。`--preflight` 只做发布前自检（校验运行时、构建上下文、变量注入、磁盘、配置解析），不构建镜像、不起容器。脚本只负责执行与判定，不改动任何步骤语义；脚本与手册冲突时以手册为准并回填修正。
+
+```bash
+bash deploy/w9-first-run.sh --preflight   # T-1 自检，可在无容器的机器上跑
+bash deploy/w9-first-run.sh               # 真机首跑（前置：Step 0 变量注入已完成）
+```
+
 **Step 0 变量注入（先于一切）**
 按 `deploy/env.prod.example` 准备变量，用 compose override 文件（或把 compose 的 `environment` 改成 `${VAR}` 形式）覆盖 dev 字面值。判据：`docker compose config` 输出里 `DATABASE_URL`、`S3_*`、`PUBLIC_BASE_URL` 为生产值，不含 `postgres:geodata@db` 这类 dev 凭据。
 

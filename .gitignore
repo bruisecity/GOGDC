@@ -8,3 +8,4 @@ node_modules/
 .ci_deps/
 backend/var/
 frontend/dist/
+var/

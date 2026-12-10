@@ -35,6 +35,8 @@ cp .env.example .env        # dev 样例（compose 已把 dev 值内联在 envir
 bash deploy/deploy.sh       # 全流程一键编排
 ```
 
+发布日（生产首跑）用 `bash deploy/w9-first-run.sh`：在 `deploy.sh` 四步之外补齐变量注入校验、迁移后业务表数校验、`/readyz` 逐项判定、门户、STAC 与当日巡检共 9 段检查，逐项输出 `PASS / WARN / SKIP / FAIL` 并给出处置指向，日志落 `var/w9-first-run-<时间戳>.log`；`--preflight` 只做发布前自检。完整口径与故障对位见 `docs/W9-DEPLOY-RUNBOOK.md`。
+
 脚本四步（也可单独执行同名子命令）：
 
 1. **infra**：`docker compose up -d db redis minio` 并逐个探活
