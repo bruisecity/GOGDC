@@ -1,7 +1,9 @@
 # GOGDC 部署指南
 
 系统部署的流程说明与编排脚本。脚本封装见 `deploy/deploy.sh`，生产环境变量样例见
-`deploy/env.prod.example`。
+`deploy/env.prod.example`。**发布当天的执行顺序、逐步判据、故障处置与回滚口径见
+`docs/W9-DEPLOY-RUNBOOK.md`（W9 发布手册），本文只讲形态与配置项。**
+
 
 ## 1. 部署形态
 
@@ -29,7 +31,7 @@ api / worker / beat / portal 之间的依赖由 compose `depends_on` + healthche
 ## 3. 首次部署（dev / 联调）
 
 ```bash
-cp .env.example .env        # dev 样例；生产用 deploy/env.prod.example 填真实值
+cp .env.example .env        # dev 样例（compose 已把 dev 值内联在 environment，.env 供宿主机侧脚本与记录用）
 bash deploy/deploy.sh       # 全流程一键编排
 ```
 
@@ -48,7 +50,9 @@ bash deploy/deploy.sh       # 全流程一键编排
 
 部署完成后的验收口径（对应 W7 验收）：
 
-- `GET /healthz` 返回正常；门户与 `#/console` 数据中台可打开。
+- `GET /healthz` 返回正常（仅进程存活）；**依赖是否真的就绪看 `GET /readyz`**：
+  DB（`SELECT 1` + pgstac schema）、Redis、存储端点逐项探测，任一失败返回 503。
+- 门户与 `#/console` 数据中台可打开。
 - 备份恢复演练：`bash backend/scripts/backup/backup_restore_drill.sh "postgresql://..."`
   期望 `RESULT: PASS`（CI 门禁同款脚本，见 W7 文档）。
 - 压测工具：`backend/scripts/loadtest.py`（目录检索 P95 与下载并发两项指标）。
@@ -60,7 +64,9 @@ bash deploy/deploy.sh       # 全流程一键编排
   `S3_ENDPOINT=http://<rgw>:8080 S3_ACCESS_KEY=... S3_SECRET_KEY=... bash deploy/deploy.sh bootstrap`。
   联调步骤与 Ceph RGW 接入细节见 `docs/W5-STORAGE-LIFECYCLE.md` 的 runbook 部分。
 - **环境变量**：全部「待填真实信息」字段见 `deploy/env.prod.example`，凭据经部署环境
-  注入，不落仓库。
+  注入，不落仓库。注意 compose 的 `environment` 是**字面值**（无 `${VAR}` 占位），
+  `--env-file` 不会覆盖它们——生产需用 override 文件或把 `environment` 改成占位符形式，
+  详见 `docs/W9-DEPLOY-RUNBOOK.md` 注意事项 1。
 - **镜像锁定**：pgstac 镜像生产建议锁定具体小版本 tag（compose 当前 dev 用 `latest`，
   起环境前评审锁定）；api / worker / beat / portal 四服务共用同一份构建产物，
   必须同版本发布（beat 的周期任务签名与 worker 的消费端要求一致）。
@@ -85,7 +91,7 @@ bash deploy/deploy.sh       # 全流程一键编排
 **告警口径**（与 W5 存储水位告警同一套环境变量与语义）：
 
 - `ALERT_WEBHOOK_URLS` 逗号分隔多路，逐路独立送达；每路最多 `ALERT_WEBHOOK_RETRIES`
-  （默认 3）次，指数退避 0.5s/1s/1.5s…，HTTP 2xx 视为送达成功；
+  （默认 3）次，重试间隔 `0.5s × 已失败次数`（默认 3 次时实际 0.5s / 1s），HTTP 2xx 视为送达成功；
 - 未配置 webhook 时仅落巡检日志（同 W5「审计日志兜底」口径，巡检不因告警通道不可用而失败）；
 - 载荷 `event`（deploy-healthcheck-fail / -pass）、`source`（gogdc-deploy-healthcheck）、
   `occurred_at`、`checked`、`failed` 字段与 W5 webhook 消费方对齐。
@@ -120,11 +126,13 @@ api 探活失败看 uvicorn 日志；portal 失败先确认 nginx 容器与反�
 | `PGSTAC_DSN` | 空 | pgSTAC 编目直连（psycopg 原生 DSN） |
 | `STORAGE_ROUTE` | object | object（Ceph RGW 主选）/ file（CephFS·NFS 备选） |
 | `S3_ENDPOINT` 等 | localhost:9000 | 对象存储 endpoint / 桶三档 / 凭据 / region |
-| `STORAGE_DIR` | ./var/storage | file 路线本地落盘目录（object 路线忽略） |
-| `PUBLIC_BASE_URL` | 空 | 门户下载入口前缀 |
-| `ALERT_WEBHOOK_URLS` / `ALERT_WEBHOOK_TIMEOUT` / `ALERT_WEBHOOK_RETRIES` | 空 / 10 / 3 | 水位告警 webhook 多路送达与重试 |
-| `DEFAULT_CATEGORY_CODE` | elevation | 入库未指定分类时的兜底分类 |
-| `ALERT_WEBHOOK_URLS` / `ALERT_WEBHOOK_TIMEOUT` / `ALERT_WEBHOOK_RETRIES` | 空 / 10 / 3 | 告警 webhook 多路送达与重试（应用内水位告警与部署巡检共用） |
+| `STORAGE_DIR` | ./var/storage | file 路线本地落盘目录（object 路线忽略；另有 `STORAGE_WARM_DIR` / `STORAGE_COLD_DIR` 对应温/冷档） |
+| `PUBLIC_BASE_URL` | 空 | 门户下载入口前缀（STAC 链接与下载入口同用；生产填 https 对外地址） |
+| `ALERT_WEBHOOK_URLS` / `ALERT_WEBHOOK_TIMEOUT` / `ALERT_WEBHOOK_RETRIES` | 空 / 10 / 3 | 水位告警 webhook 多路送达与重试（应用内水位告警与部署巡检共用） |
+| `DEFAULT_CATEGORY_CODE` | elevation | 入库未指定分类时的兜底分类（须存在于分类字典，否则 worker 跳过落盘并告警） |
+| `SOURCES_CONFIG` | 空 | 源注册表路径覆盖（默认 `backend/config/sources.yaml`，已随镜像打包） |
+| 各源 `auth.token_env`（如 `WORLDPOP_TOKEN`） | 无 | 数据源凭证：只写环境变量名，值须注入 api 与 worker |
+
 
 ## 7. 常见问题
 

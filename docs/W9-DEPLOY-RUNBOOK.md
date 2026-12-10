@@ -1,0 +1,275 @@
+# W9 发布手册：GOGDC 部署与运维 Runbook
+
+面向执行发布的人（或 agent）。本手册是**操作口径**：按顺序做什么、每步怎么判通过、失败怎么处置、出问题怎么回滚。
+部署形态与环境变量清单的说明性内容在 `deploy/README.md`；本手册与其不重复，只把「判据」和「处置」写实。
+
+依据文件（均以仓库当前内容为准，本手册的每条命令与判据都能在其中找到出处）：
+`deploy/deploy.sh`、`deploy/healthcheck.sh`、`deploy/healthcheck.crontab`、`deploy/env.prod.example`、
+`docker-compose.yml`、`backend/Dockerfile`、`backend/app/config.py`、`backend/app/core/probes.py`、
+`backend/app/services/sources/registry.py`、`backend/config/sources.yaml`、`frontend/nginx.conf`。
+
+版本口径：本手册对应 **W8 前置冲刺合入后的代码基线**（远端 main `4b93493`，后端 367 passed / 6 skipped）。发布不同基线时，第 4 节「本次发布增量」需按当次 diff 重写。
+
+---
+
+## 0. 发布物构成
+
+| 项 | 内容 | 来源 |
+| --- | --- | --- |
+| 镜像 | `api` / `worker` / `beat` / `portal`（前三个共用 `backend/` 构建上下文，但**是三份独立镜像**） | `docker-compose.yml` |
+| 配置 | 环境变量（生产经部署环境注入） + `backend/config/sources.yaml`（**随镜像打包**） | `backend/app/config.py`、`Dockerfile` |
+| 数据库 | Alembic 迁移（`backend/migrations`），无手工 DDL | `deploy/deploy.sh` |
+| 对象存储 | 热/温/冷三桶（bootstrap 脚本幂等创建） | `scripts/s3_bootstrap.py` |
+| 运维脚本 | `deploy/healthcheck.sh` + crontab 样例 | `deploy/` |
+
+七个服务与端口（`docker-compose.yml`）：
+
+- `db`（`ghcr.io/stac-utils/pgstac`）5432 —— 业务库 + pgSTAC 编目同库
+- `redis`（`redis:7-alpine`）6379 —— Celery broker
+- `minio`（`minio/minio`）9000 / 9001 —— **仅 dev/联调**，生产换 Ceph RGW
+- `api`（`backend/` 构建）8000 —— FastAPI，`/healthz` 与 `/readyz`
+- `worker`（同 api 镜像）—— 采集 → 检测 → 编目 → 存储
+- `beat`（同 api 镜像）—— 每 300s 一轮派发、每 3600s 水位巡检、每 86400s 生命周期迁移
+- `portal`（`frontend/` 构建）4173 —— nginx 托管 SPA，`/api` 与 `/stac` 反代到 `api:8000`
+
+---
+
+## 1. 发布前检查表（T-1 天，全绿才进发布窗口）
+
+- **代码基线**：远端 `main` 提交与待发布版本一致；CI 三 job（backend / frontend / migrate-smoke）全绿。本地等价门禁 `bash scripts/ci-local.sh`，判据：后端 `pytest tests -q` 不低于 367 passed、前端 `npm test` 与 `npm run build` 通过、退出码 0。
+- **镜像可构建**：`docker compose build` 成功；记录本次四个镜像的 tag（回滚时按 tag 回退）。
+- **pgstac tag 已锁版本**：compose 当前为 `latest`，生产必须换成已评审的具体小版本，且该 tag 与本次迁移兼容。
+- **变量齐备**：`deploy/env.prod.example` 列出的每一项都有真实值，且已确认**注入方式生效**（见注意事项 1，`--env-file` 对当前 compose 无效）。
+- **存储就绪**：Ceph RGW endpoint 可达、三档桶名确定、access/secret 已入密钥管理（不落仓库）。
+- **网络与域名**：对外 `PUBLIC_BASE_URL`（https）确定；8000/4173 只经前置反代暴露；5432/6379/9001 不对外。
+- **发布前基线备份**：对业务库做一次 `pg_dump` 并异机留存，作为回滚兜底（不依赖演练脚本）。
+- **回滚预案**：上一版四镜像 tag 可用；本次若含迁移，写明 `alembic downgrade` 目标 revision 与评估结论。
+
+---
+
+## 2. 首次部署（按序执行；每步有通过判据）
+
+**Step 0 变量注入（先于一切）**
+按 `deploy/env.prod.example` 准备变量，用 compose override 文件（或把 compose 的 `environment` 改成 `${VAR}` 形式）覆盖 dev 字面值。判据：`docker compose config` 输出里 `DATABASE_URL`、`S3_*`、`PUBLIC_BASE_URL` 为生产值，不含 `postgres:geodata@db` 这类 dev 凭据。
+
+**Step 1 基础设施**
+```bash
+docker compose up -d db redis minio      # 生产不起 minio，只起 db redis
+```
+判据（脚本内 `wait_for` 为 60 次 × 2 秒 = 120 秒超时）：
+- `docker compose exec -T db pg_isready -U postgres -d geodata` 通过
+- `docker compose exec -T redis redis-cli ping` 返回 `PONG`
+- dev 额外：`curl -fsS http://localhost:9000/minio/health/live`
+
+失败处置：120 秒未就绪脚本直接 `::error::` 退出。先看 `docker compose ps --all` 与 `docker compose logs db`；空卷 initdb 失败多为权限问题（compose 已设 `user: root`，`POSTGRES_USER` 必须是 `postgres`，这是镜像内置 `990_pgstac.sh` 的硬要求）。
+
+**Step 2 数据库迁移**
+```bash
+docker compose run --rm --no-deps api alembic upgrade head
+```
+判据：退出码 0；`public` schema 下有业务表。失败处置见第 7 节「迁移异常」。**禁止 `psql` 手工灌 DDL**。
+
+**Step 3 对象存储建桶（幂等）**
+```bash
+# dev：继承 compose 里 MinIO 凭据
+bash deploy/deploy.sh bootstrap
+# 生产：显式注入 RGW 凭据
+S3_ENDPOINT=http://<rgw>:8080 S3_ACCESS_KEY=<...> S3_SECRET_KEY=<...> bash deploy/deploy.sh bootstrap
+```
+判据：脚本输出三桶创建/已存在均成功；桶名与 `S3_BUCKET` / `S3_WARM_BUCKET` / `S3_COLD_BUCKET` 一致。
+
+**Step 4 起应用服务**
+```bash
+docker compose up -d api worker beat portal
+bash deploy/deploy.sh verify        # 探 /healthz + :4173，并打印 docker compose ps
+```
+判据：`/healthz` 返回 `{"status":"ok","app":"geodata-console","env":"prod"}`；`docker compose ps` 中 api/worker/beat/portal 均为 running（不是 restarting）。
+
+**Step 5 就绪验收（真正的上线门禁）**
+```bash
+curl -fsS http://localhost:8000/readyz
+```
+判据：HTTP 200 且 `status=ok`，并逐项看 `checks`：
+- `database`：`select1=ok` 且 `pgstac=yes`
+- `redis`：`ping=pong`
+- `storage`：`route=object status=<任意 <500>`
+
+任一失败返回 503，按第 7 节处置。**只看 `/healthz` 不算验收**（它不碰任何外部依赖）。
+
+**Step 6 装巡检**
+```bash
+crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
+30 8 * * * cd /opt/GOGDC && ALERT_WEBHOOK_URLS=<...> bash deploy/healthcheck.sh >> var/healthcheck.log 2>&1
+```
+判据：手动执行 `HEALTHCHECK_SKIP_MINIO=1 bash deploy/healthcheck.sh` 输出 `RESULT: PASS`、退出码 0。
+
+---
+
+## 3. 生产与 dev 的差异（照此覆盖，勿沿用 dev 值）
+
+| 维度 | dev / 联调（compose 现状） | 生产必须改 |
+| --- | --- | --- |
+| 对象存储 | compose 内 MinIO，凭据 `geoadmin` / 明文 | 不起 minio；`STORAGE_ROUTE=object` 指向 Ceph RGW；凭据入密钥管理 |
+| 变量注入 | `environment` 硬编码字面值 | override 文件或 `${VAR}` 占位（`--env-file` 对字面值无效） |
+| pgstac 镜像 | `latest` | 锁定具体小版本 tag |
+| 端口 | 5432/6379/9000/9001/8000/4173 全暴露 | 仅保留反代入口；db/redis/对象存储不对公网暴露 |
+| 对外地址 | `PUBLIC_BASE_URL=http://localhost:8000` | https 域名（门户对外地址），STAC 链接与下载入口都取它 |
+| 巡检 | 默认 12 项（含 minio） | `HEALTHCHECK_SKIP_MINIO=1` 变 10 项 |
+| 重启策略 | 未设 `restart:` | 建议 `restart: unless-stopped`（当前崩溃后不会自动拉起） |
+| 备份 | 演练脚本按需跑 | 定期低峰演练 + `pg_dump` 产物异地归档 |
+
+---
+
+## 4. 本次发布（W8 → W9）增量：四件必做
+
+1. **重建镜像**：`backend/requirements.txt` 新增 `pyyaml>=6.0`。api / worker / beat 是三份独立构建（各写 `build: ./backend`），必须 `docker compose build` 全建；**只重建 api 会让 worker/beat 启动时 `import yaml` 失败**。portal 无需重建。
+2. **`backend/config/sources.yaml` 随镜像打包**（Dockerfile `COPY . .`）。增删源、调优先级、改映射都等于改镜像：要么 rebuild，要么挂载该文件并用 `SOURCES_CONFIG` 指向容器内路径。容器内手改文件随重建丢失。
+3. **配置错误会让服务起不来**：`registry.py` 在 import 期执行 `REGISTRY = load_registry()`。YAML 缺失、语法错、未知 protocol / transform、缺 mapping / endpoint、adapter 引用错，都会让 api、worker、beat 启动失败（portal 不受影响）。上线前冒烟：
+   ```bash
+   docker compose run --rm api python -c "import app.main"
+   ```
+4. **`PUBLIC_BASE_URL` 必须显式配**：`routes/stac.py` 用它生成绝对链接与下载入口；不配则按 `request.base_url` 推导，而 `frontend/nginx.conf` 只透传 `Host`、没有 `X-Forwarded-Proto`，反代后可能产出 `http://` 内网地址，eodag / pystac-client 跟随即失败。
+
+新增端点 `GET /stac/v1/search` 不需要改 nginx（`/stac/` 已反代）；若前面还有网关/WAF，需放行该路径的 GET 与 POST 及 `application/geo+json`。
+
+迁移：本次**无 schema 变更**（W8 提交不含 `backend/migrations` 与模型改动），`migrate` 只为幂等收敛，回滚不涉及数据修复。
+
+---
+
+## 5. 发布后验证清单
+
+| 验证项 | 命令 / 动作 | 通过标准 |
+| --- | --- | --- |
+| 进程存活 | `curl -fsS http://localhost:8000/healthz` | 200，`status=ok`，`env=prod` |
+| 依赖就绪 | `curl -fsS http://localhost:8000/readyz` | 200，`database` 含 `pgstac=yes`、`redis` 含 `ping=pong`、`storage` status <500 |
+| 门户可用 | 浏览器打开 `http://localhost:4173/` 与 `#/console` | 页面渲染，八面板可打开，无接口报错 |
+| STAC 发现链 | `curl -s http://<portal>/stac/v1/` | `links` 含 `rel=search` 的 POST 与 GET，media type `application/geo+json` |
+| 生态接入 | pystac-client 指向 `http://<portal>/stac/v1` 做一次 `search` | 返回 FeatureCollection；条目 `assets` 的 href 可下载 |
+| 采集通道 | `POST /harvest/dispatch/run` 或等 beat 300s 一轮；`GET /harvest/dispatch/status` | `active_sources = ["usgs","gbif","esa"]`，健康度可查，失败分类有值 |
+| 存储链路 | 触发一次采集后查桶内对象；`GET /api/...` 下载链接 | 对象落桶，下载链接取 `PUBLIC_BASE_URL` 前缀且可访问 |
+| 巡检 | `HEALTHCHECK_SKIP_MINIO=1 bash deploy/healthcheck.sh` | `RESULT: PASS`，exit 0（生产 10 项） |
+| 备份演练 | `bash backend/scripts/backup/backup_restore_drill.sh "<dsn>"` | 输出 `RESULT: PASS` |
+| 压测（可选） | `backend/scripts/loadtest.py` | 记录 P95 与下载并发；口径限制见 `docs/W7-CONSOLE-PERF-BACKUP.md` |
+
+---
+
+## 6. 日常运维
+
+- **巡检**：每日 `30 8 * * *` 一轮（`deploy/healthcheck.crontab`）；默认 12 项 = 5 项探活（db / redis / minio / api / portal）+ 7 个容器运行态；生产 `HEALTHCHECK_SKIP_MINIO=1` 为 10 项。
+- **告警**：`ALERT_WEBHOOK_URLS` 逗号分隔多路，逐路独立送达；每路上限 `ALERT_WEBHOOK_RETRIES`（默认 3）次，重试间隔为 `0.5s × 已失败次数`（默认 3 次时实际只等 0.5s、1s），HTTP 2xx 视为送达成功，单次超时 `ALERT_WEBHOOK_TIMEOUT`（默认 10s）。未配 webhook 时仅落日志，**巡检失败不会通知任何人**。
+- **全通过也通知**：`HEALTHCHECK_NOTIFY_OK=1` 才会发 `deploy-healthcheck-pass` 事件。
+- **日志**：巡检写 `var/healthcheck.log`，需接 logrotate 或定期清理；应用日志走 `docker compose logs <svc>`。
+- **备份**：`backup_restore_drill.sh` 的灾难口径是「DROP 全部业务表后从备份恢复、行数逐一核对」，**破坏性**，只在低峰、独立实例执行；生产另需把 `pg_dump` 产物按异地留存策略归档。
+- **周期任务**：beat 每 300s 派发一轮（cron 到期判定在服务层，与轮询间隔解耦）、每小时水位巡检、每日生命周期迁移。改调度只动配置，不改代码。
+
+---
+
+## 7. 故障处置（按巡检/探针项对位）
+
+| 现象 | 首查 | 处置 |
+| --- | --- | --- |
+| `db pg_isready` FAIL | `docker compose logs db`；磁盘余量；`pgdata` 卷是否被误删 | 恢复卷/扩盘后重启 db；不要在库未起时跑 migrate |
+| `redis ping` FAIL | 容器内存、持久化配置、`docker compose logs redis` | 重启 redis；确认 broker 无堆积后重启 worker/beat |
+| `minio 存活探针` FAIL（仅 dev） | 容器状态、9000 端口占用 | dev 环境重启 minio；生产应设 `HEALTHCHECK_SKIP_MINIO=1`，此项不该出现 |
+| `api /healthz` FAIL | `docker compose logs api` | 见下一行「api 起不来」 |
+| api / worker / beat 反复重启，日志首行是 `RegistryConfigError` | `sources.yaml` 是否合法、`SOURCES_CONFIG` 指向的文件是否存在且已挂载、镜像是否包含 PyYAML | 修 YAML 或改挂载路径后重启三个服务；先在容器内跑 `python -c "import app.main"` 验证 |
+| worker / beat 日志 `ModuleNotFoundError: yaml` | 镜像未重建（本次发布最常见的漏项） | `docker compose build` 后重建容器 |
+| `portal 首页` FAIL | nginx 容器、`frontend/nginx.conf` 反代目标是否指向 `api:8000` | 重启 portal；api 未起时 portal 首页仍应可开，若不可开先查 nginx |
+| 容器运行态 FAIL | `docker compose ps --all --format '{{.Service}}={{.State}}'` | 按退出码定位；OOM 则先看 worker 大批量采集内存 |
+| `/readyz` 503 | 读 `checks` 三项明细 | 按失败项分别处置：database → 连接串/账号/库；redis → broker；storage → RGW endpoint 与网络 |
+| `/readyz` 200 但 `pgstac=no` | 迁移是否跑过、pgstac schema 是否装载 | 跑 `alembic upgrade head`；确认 pgstac 镜像初始化完成（`information_schema.schemata` 里有 `pgstac`） |
+| STAC 检索为空但服务健康 | `PGSTAC_DSN` 是否为空 | 配 `PGSTAC_DSN` 并重启 api；空值会让 STAC 路由回空响应 |
+| 采集任务连续「凭证失效」 | 对应源的环境变量是否注入到 **worker 与 api** | 补变量后重启容器并重跑任务；该失败 `retryable=False`，不会自愈 |
+| 采集成功但未落盘 | `DEFAULT_CATEGORY_CODE` 是否存在于分类字典 | 补字典行或改用有效编码；worker 日志会有「未配置，跳过落盘」告警 |
+| 迁移报 schema 异常 / 表建错位置 | 是否走了 `alembic upgrade head` | 只用 Alembic；pgstac 镜像会劫持 `search_path`，手工 DDL 会落到错误 schema |
+
+---
+
+## 8. 升级与回滚
+
+**常规升级**
+1. `docker compose build`（api / worker / beat / portal 同步构建，记录新 tag）
+2. `bash deploy/deploy.sh migrate`（幂等）
+3. 滚动重启：`docker compose up -d api worker beat portal`（先 api，探 `/readyz`，再 worker/beat，最后 portal）
+4. 按第 5 节验证清单抽查关键四项（healthz / readyz / STAC 落地页 / dispatch status）
+
+停机窗口内派发由 Redis 队列 + cron 到期判定兜底，错过的周期下一轮补判；跨 `time_window` 的任务需在窗口内确认是否补跑。
+
+**回滚**
+- **镜像级**（首选，本次发布适用）：`docker compose up -d` 指回上一版 tag（override 文件里固定 image），无需回滚数据；回滚后重跑第 5 节四项验证。
+- **配置级**：`git revert` 对应提交后重建镜像（`sources.yaml` 在镜像内）；临时救急可挂载旧 YAML + `SOURCES_CONFIG` 覆盖，重启三个服务。
+- **数据级**：仅当本次含迁移且必须回退时，`alembic downgrade <revision>` 前先做基线备份，并逐条评估 downgrade 脚本的可逆性；无迁移的发布不要动数据层。
+- **回滚判据**：`/readyz` 持续 503、worker/beat 无法启动、采集连续全失败、STAC 生态接入方报链接不可用——满足任一条即回滚，不在发布窗口内现场调试超过 15 分钟。
+
+---
+
+## 9. 注意事项
+
+1. **`--env-file` 不会生效**：当前 compose 的 `environment` 全是硬编码字面值（无 `${VAR}` 占位），`docker compose --env-file deploy/env.prod.example up` 仍会用 dev 凭据。生产必须用 override 文件或改成占位符形式。
+2. 各服务**未设 `restart:` 策略**，崩溃后不会自动拉起，只能靠巡检发现；生产建议补 `restart: unless-stopped`。
+3. `/healthz` 只证明进程在线；`deploy.sh verify` 与 `healthcheck.sh` 都用它。**上线门禁请用 `/readyz`**。
+4. `/readyz` 要看 `detail`：`database` 状态 ok 时 `pgstac` 仍可能是 `no`，此时 STAC 检索为空而整体显示 ok。
+5. `probe_storage` 对 S3 端点只判「有应答且 <500」，403 也算在线 —— **端点在线 ≠ 凭据可用**；凭据错只能靠 bootstrap 或实际上下载一次暴露。
+6. `PGSTAC_DSN` 留空 = 编目未启用，STAC 路由回空响应；生产必须配，且与 `DATABASE_URL` 指向同库（协议前缀不同）。
+7. 数据源凭证只存**环境变量名**（`auth.token_env`，库内 `data_source.credential_ref` 可覆盖）。值要注入到 **worker**（采集主路径）和 **api**（手动 `POST /harvest/dispatch/run` 也会装配适配器）——有任一处缺失就会「凭证失效」。
+8. 当前在役三源 `usgs` / `gbif` / `esa` 均 `auth: none`，本次上线**不需要新增凭证**；启用 WorldPop 这类新源才需要（如 `WORLDPOP_TOKEN`）。
+9. `SOURCES_CONFIG` 一旦设置，必须指向容器内真实存在的文件；写成宿主机路径又没挂载 = api/worker/beat 全部起不来。
+10. 迁移只用 Alembic；pgstac 镜像把数据库级 `search_path` 设为 `pgstac, public`，手工 DDL 会建到错误 schema（W7 已用三层修复，勿回退）。
+11. api / worker / beat / portal 必须**同版本发布**：beat 的周期任务签名与 worker 消费端要求一致，混版本会出现任务不被消费；pgstac 生产锁 tag，`latest` 只留给 dev。
+12. 巡检默认 12 项，生产无 minio 时 10 项；`ALERT_WEBHOOK_URLS` 不配则失败只落日志，**不会告警**。
+13. 备份演练是「DROP 全部业务表后恢复」，属破坏性操作；生产演练与 `pg_dump` 异地归档是两件事，都要做。
+14. 新端点 `GET /stac/v1/search` 不需改 nginx，但前置网关/WAF 需放行 GET 与 POST 及 `application/geo+json`。
+15. `DEFAULT_CATEGORY_CODE` 必须在分类字典中存在，否则 worker 跳过落盘并告警。
+16. 巡检日志需 logrotate；未配置轮转时 `var/healthcheck.log` 会按日增长。
+
+---
+
+## 附录 A：变量清单（按服务）
+
+| 变量 | 默认 | 注入到 | 生产必填 |
+| --- | --- | --- | --- |
+| `APP_NAME` / `APP_ENV` | geodata-console / dev | api | 是（`APP_ENV=prod`） |
+| `DATABASE_URL` | 本地 5432 | api / worker / beat | 是 |
+| `REDIS_URL` | redis://localhost:6379/0 | api / worker / beat | 是 |
+| `PGSTAC_DSN` | 空 | api / worker | 是（空则 STAC 空响应） |
+| `STORAGE_ROUTE` | object | api / worker | 是 |
+| `S3_ENDPOINT` | http://localhost:9000 | api / worker / bootstrap | 是（RGW 地址） |
+| `S3_REGION` | us-east-1 | api / worker / bootstrap | 是 |
+| `S3_BUCKET` / `S3_WARM_BUCKET` / `S3_COLD_BUCKET` | geodata-hot / -warm / -cold | api / worker / bootstrap | 是 |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | 空 | api / worker / bootstrap | 是（密钥管理） |
+| `STORAGE_DIR` / `STORAGE_WARM_DIR` / `STORAGE_COLD_DIR` | ./var/storage(±) | api / worker | 仅 file 路线 |
+| `PUBLIC_BASE_URL` | 空 | api | 是（https 对外地址） |
+| `ALERT_WEBHOOK_URLS` | 空 | api / worker + healthcheck.sh | 建议 |
+| `ALERT_WEBHOOK_TIMEOUT` / `ALERT_WEBHOOK_RETRIES` | 10 / 3 | api / worker + healthcheck.sh | 建议 |
+| `DEFAULT_CATEGORY_CODE` | elevation | worker | 是（须存在于字典） |
+| `SOURCES_CONFIG` | 空（默认仓库内 `backend/config/sources.yaml`） | api / worker / beat | 仅外部挂载时 |
+| 各源 `auth.token_env`（如 `WORLDPOP_TOKEN`） | 无 | worker + api | 仅启用需认证的源时 |
+| 巡检脚本附加：`HEALTHCHECK_SKIP_MINIO` / `HEALTHCHECK_NOTIFY_OK` / `HEALTHCHECK_API_URL` / `HEALTHCHECK_PORTAL_URL` / `HEALTHCHECK_MINIO_URL` / `HEALTHCHECK_COMPOSE` | 0 / 0 / localhost 默认 | healthcheck.sh 宿主侧 | 生产 `SKIP_MINIO=1` |
+
+## 附录 B：数据源注册表现状（`backend/config/sources.yaml`）
+
+| code | 协议族 | 优先级 | 认证 | 页大小 / 上限 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| `usgs` | api（特例） | 30 | none | `max` 上限 500、`max_pages=1` | 单页返回，参数集源站自定义 |
+| `gbif` | querystring | 20 | none | `limit` 上限 300、`max_pages=1` | `offset` 翻页，`endOfRecords` 终止 |
+| `esa` | odata | 10 | none | `$top` 上限 100、`max_pages=1` | `$filter/$orderby`，`@odata.nextLink` 翻页 |
+
+优先级越大越先派发；`enabled: false` 的源不进调度但可保留库内 `data_source` 行。新增同族源只写 YAML（`protocol / endpoint / auth / mapping`），不写 Python 类。
+
+## 附录 C：发布当天勾选表
+
+- [ ] CI 三 job 绿；本地 `bash scripts/ci-local.sh` 退出码 0
+- [ ] `docker compose config` 中变量为生产值（无 dev 凭据残留）
+- [ ] `docker compose build` 完成，四镜像 tag 已记录
+- [ ] 发布前 `pg_dump` 基线已异机留存
+- [ ] infra 三项探活通过（db / redis + dev 的 minio）
+- [ ] `alembic upgrade head` 退出码 0
+- [ ] 三桶创建/已存在确认（桶名与变量一致）
+- [ ] api / worker / beat / portal 全 running
+- [ ] `/readyz` 200 且 `database.pgstac=yes`
+- [ ] 门户首页与 `#/console` 可开
+- [ ] STAC 落地页 `rel=search`（POST + GET）存在
+- [ ] pystac-client 检索成功（或记录为待真机验证）
+- [ ] `HEALTHCHECK_SKIP_MINIO=1 bash deploy/healthcheck.sh` → `RESULT: PASS`
+- [ ] crontab 已装，`var/healthcheck.log` 可写且已纳入轮转
+- [ ] 备份演练 / 压测按计划排期，未执行项已记录

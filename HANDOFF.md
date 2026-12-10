@@ -12,6 +12,7 @@
 - **W1–W7 全部交付完成**，实际进度大幅超前于设计文档排期日历（W7 排期在 2027-01-04–01-08，实际 2026-11-26 已收口且 CI 绿）。
 - **W8 前置冲刺（P0-1 / P0-2 / P1-3 / P1-4 / P1-5）已完成**：采集层声明式映射 + 协议族抽象 + 源注册表配置化 + 认证插件分离 + STAC 生态对齐。详见 `docs/W8-P0-P1-COLLECT-DECLARATIVE.md`。
 - 远端 `main` 已包含本轮变更（提交以 `git log -1` 为准），CI 三 job（backend / frontend / migrate-smoke）全绿。
+- **W9 发布手册已固化**：`docs/W9-DEPLOY-RUNBOOK.md`——发布前检查表、逐步判据、故障处置、升级回滚与 16 条注意事项；`deploy/README.md` 已指向该手册。
 - 测试基线：后端 **367 passed / 6 skipped**（W6 基线 273 + 本轮新增 94）；前端 7 项单测 + vite build 通过。
 - 仓库无未推送改动；`.gitignore` 已覆盖 `backend/var/`、`frontend/dist/` 运行产物。
 
@@ -31,6 +32,7 @@
 **W7 之外的补充交付**（应用户评论追加）：
 
 - `deploy/`：部署指南 README + 一键编排 `deploy.sh`（infra→migrate→bootstrap→app→verify）+ 生产环境变量样例 `env.prod.example`。
+- `docs/W9-DEPLOY-RUNBOOK.md`：W9 发布手册（发布前检查表 / 逐步判据 / 后置验证 / 故障处置 / 升级回滚 / 变量与数据源附录）。
 - `deploy/healthcheck.sh` + `healthcheck.crontab`：部署环境每日健康巡检（12 项）与故障告警，告警通道复用 W5 的 `ALERT_WEBHOOK_*` 语义（多路、逐路指数退避重试、2xx 成功、未配置仅日志兜底）。
 - 采集调度流程已沉淀为可复用技能（multigeodata-harvest-dispatch，agent 侧资产，不在仓库）。
 
@@ -84,6 +86,7 @@ bash scripts/ci-local.sh                                  # 本地 CI 等价（�
 docker compose up -d db redis && cd backend && DATABASE_URL=postgresql+psycopg://postgres:geodata@localhost:5432/geodata alembic upgrade head
 bash deploy/deploy.sh                                      # 全流程一键部署（详见 deploy/README.md）
 bash deploy/healthcheck.sh                                 # 手动巡检；每日调度见 deploy/healthcheck.crontab
+# 发布当天按 docs/W9-DEPLOY-RUNBOOK.md 执行：检查表 → 分步判据 → /readyz 验收 → 故障处置 / 回滚
 bash backend/scripts/backup/backup_restore_drill.sh "postgresql://postgres:geodata@localhost:5432/geodata"   # 备份恢复演练
 ```
 

@@ -6,13 +6,17 @@ Geodata（GOGDC）数据中台
 [交互设计稿](https://xcnhob85kcys.feishu.cn/page/JsNZme8i0dNVD9af3IgcrRbCnCg) ·
 [轻量技术设计框架与垂直切片排期](https://my.feishu.cn/docx/GoIfdo22poAbdKxSxYtchEvJnff)
 
-8 周排期（2026-11-23 ~ 2027-01-15）已启动，当前：**W7 数据中台四面板接真实 API + 压测与备份演练**。
+8 周排期（2026-11-23 ~ 2027-01-15）已启动，当前：**W8 前置冲刺完成（采集层声明化 + 配置化基座）**。
+远端状态以 `git log` 为准；发布执行口径见
+[docs/W9-DEPLOY-RUNBOOK.md](docs/W9-DEPLOY-RUNBOOK.md)。
 逐周进展见 [docs/W1-KICKOFF.md](docs/W1-KICKOFF.md) ·
 [docs/W2-DATALAYER.md](docs/W2-DATALAYER.md) ·
 [docs/W3-CATALOG.md](docs/W3-CATALOG.md) ·
 [docs/W4-PORTAL-COMPLIANCE.md](docs/W4-PORTAL-COMPLIANCE.md) ·
 [docs/W5-STORAGE-LIFECYCLE.md](docs/W5-STORAGE-LIFECYCLE.md) ·
-[docs/W6-MULTISOURCE.md](docs/W6-MULTISOURCE.md) / W7：[docs/W7-CONSOLE-PERF-BACKUP.md](docs/W7-CONSOLE-PERF-BACKUP.md)。
+[docs/W6-MULTISOURCE.md](docs/W6-MULTISOURCE.md) /
+[docs/W7-CONSOLE-PERF-BACKUP.md](docs/W7-CONSOLE-PERF-BACKUP.md) /
+[docs/W8-P0-P1-COLLECT-DECLARATIVE.md](docs/W8-P0-P1-COLLECT-DECLARATIVE.md)。
 
 ## 技术栈（技术方案第四章，待 W1 评审定稿）
 
@@ -38,12 +42,13 @@ uvicorn app.main:app --reload
 ```
 
 完整部署流程（一键编排 / 生产要点 / 备份演练 / 环境变量清单）见
-[deploy/README.md](deploy/README.md)：`bash deploy/deploy.sh`
+[deploy/README.md](deploy/README.md)：`bash deploy/deploy.sh`；发布当天的检查表、逐步判据、故障处置与回滚见
+[docs/W9-DEPLOY-RUNBOOK.md](docs/W9-DEPLOY-RUNBOOK.md)。
 
 ## 测试与 CI
 
 ```bash
-bash scripts/ci-local.sh          # 本地 CI 等价脚本：装依赖 + 编译检查 + 66 例测试
+bash scripts/ci-local.sh          # 本地 CI 等价脚本：装依赖 + 编译检查 + 全量测试（当前 367 passed / 6 skipped）
 ```
 
 - 远端 CI：GitHub Actions（`.github/workflows/ci.yml`）——单测 job + pgSTAC 镜像迁移冒烟 job，push 即自动执行
