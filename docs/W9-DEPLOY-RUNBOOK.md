@@ -26,7 +26,7 @@
 
 - `db`（`ghcr.io/stac-utils/pgstac`）5432 —— 业务库 + pgSTAC 编目同库
 - `redis`（`redis:7-alpine`）6379 —— Celery broker
-- `minio`（`minio/minio`）9000 / 9001 —— **仅 dev/联调**，生产换 Ceph RGW
+- `minio`（`${MINIO_IMAGE:-pgsty/silo}`）9000 / 9001 —— **仅 dev/联调**，生产换 Ceph RGW；镜像名可覆盖，见第 7 节「minio 镜像拉取失败」
 - `api`（`backend/` 构建）8000 —— FastAPI，`/healthz` 与 `/readyz`
 - `worker`（同 api 镜像）—— 采集 → 检测 → 编目 → 存储
 - `beat`（同 api 镜像）—— 每 300s 一轮派发、每 3600s 水位巡检、每 86400s 生命周期迁移
@@ -184,6 +184,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | worker / beat 日志 `ModuleNotFoundError: yaml` | 镜像未重建（本次发布最常见的漏项） | `docker compose build` 后重建容器 |
 | `portal 首页` FAIL | nginx 容器、`frontend/nginx.conf` 反代目标是否指向 `api:8000` | 重启 portal；api 未起时 portal 首页仍应可开，若不可开先查 nginx |
 | `docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata for docker.io` | 发布机出网与 DNS：`getent hosts registry-1.docker.io`、`curl -I https://registry-1.docker.io/v2/`、`docker pull nginx:alpine` 单发试 | 三类处置按序试：① `/etc/docker/daemon.json` 配 `registry-mirrors` 后 `systemctl reload docker`；② 在可出网主机 `docker pull` 后 `docker save`/`load` 或 `docker tag` 到原名；③ 给 dockerd 配代理。修好先用首跑脚本的 S1 预取段验证，再跑 build |
+| **minio 镜像拉取失败**（`manifest unknown` / `not found` / `denied`，其它镜像都正常） | 不是出网问题：上游已停止分发社区镜像 `minio/minio`。判据：同一次 S1 里 `docker.io`/`ghcr.io` 的其它镜像都能拉，只有这一张失败 | ① 默认已换 `${MINIO_IMAGE:-pgsty/silo:latest}`（社区维护的 MinIO 分支，保留 S3 API、`MINIO_ROOT_*`、`/data` 布局、`/minio/health/live` 路由；**此处不能拉取时先确认 tag 存在**）；② 企业内已有可信镜像 → `MINIO_IMAGE=<镜像:tag>` 后再跑；③ 生产根本不用 minio → `MINIO=0`，S1 会把该镜像记 SKIP 而非 FAIL，对象存储改指 Ceph RGW |
 | 容器运行态 FAIL | `docker compose ps --all --format '{{.Service}}={{.State}}'` | 按退出码定位；OOM 则先看 worker 大批量采集内存 |
 | `/readyz` 503 | 读 `checks` 三项明细 | 按失败项分别处置：database → 连接串/账号/库；redis → broker；storage → RGW endpoint 与网络 |
 | `/readyz` 200 但 `pgstac=no` | 迁移是否跑过、pgstac schema 是否装载 | 跑 `alembic upgrade head`；确认 pgstac 镜像初始化完成（`information_schema.schemata` 里有 `pgstac`） |
@@ -230,7 +231,8 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 14. 新端点 `GET /stac/v1/search` 不需改 nginx，但前置网关/WAF 需放行 GET 与 POST 及 `application/geo+json`。
 15. `DEFAULT_CATEGORY_CODE` 必须在分类字典中存在，否则 worker 跳过落盘并告警。
 16. 巡检日志需 logrotate；未配置轮转时 `var/healthcheck.log` 会按日增长。
-17. **发布机必须先解决镜像拉取**：本次首跑实测卡在 S1 构建，`nginx:alpine` 从 `registry-1.docker.io` 拉取 `dial tcp ... i/o timeout`（出网/DNS 问题，不是代码问题）。六张必需镜像：`python:3.12-slim`、`node:20-alpine`、`nginx:alpine`（build 用）、`ghcr.io/stac-utils/pgstac`、`redis:7-alpine`、`minio/minio`（运行用）。
+17. **发布机必须先解决镜像拉取**：本次首跑实测卡在 S1 构建，`nginx:alpine` 从 `registry-1.docker.io` 拉取 `dial tcp ... i/o timeout`（出网/DNS 问题，不是代码问题）。六张必需镜像：`python:3.12-slim`、`node:20-alpine`、`nginx:alpine`（build 用）、`ghcr.io/stac-utils/pgstac`、`redis:7-alpine`、`${MINIO_IMAGE:-pgsty/silo}`（运行用）。
+18. **对象存储镜像来源变更（2026-12-11）**：`minio/minio` 已不再分发社区镜像，第二次首跑 `docker pull minio/minio:latest` 失败而其余五张全部成功，据此把 compose 的 minio 默认镜像换成社区维护的 MinIO 分支 SILO（`pgsty/silo`，保留 S3 API / `MINIO_ROOT_*` / `/data` 布局 / `/minio/health/live` 路由，服务名与卷名不变）。依据：Pigsty SILO 20260806 发布说明（`app/minio` 由 app/silo 取代、`docker.io/pgsty/minio` 冻结为 20260804 归档）与 Pigsty 文档 `app/silo`（`SILO_IMAGE` 默认 `docker.io/pgsty/silo:latest`）。Docker Hub 条目下架与 quay.io 拒绝匿名拉取两事仅见第三方通报（2026-09～11），未在发布机上复验；**发布机拉取成功与否以 S1 段实测为准**，拉不动就按第 7 节那行改用企业镜像或 `MINIO=0`。`pgstac` 仍为 `latest`（见第 1 节）。
 
 ---
 

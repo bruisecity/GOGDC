@@ -11,6 +11,8 @@
 # 可选环境变量：
 #   PROD=1                  按生产口径检查变量覆盖（默认只告警、不阻断）
 #   MINIO=0                 强制不起 minio（默认：object 路线且 S3_ENDPOINT 非本机时自动不起）
+#   MINIO_IMAGE=<镜像>      对象存储镜像（默认 pgsty/silo:latest；上游 minio/minio 已停止分发）
+#   PULL_TIMEOUT=300        单次镜像拉取超时秒数
 #   ALLOW_UNPINNED_PGSTAC=1 允许 pgstac 用 latest（仅 dev；生产禁止）
 #   APP_BASE=http://localhost:8000   API 基址（反代场景改成对外地址）
 #   PORTAL_BASE=http://localhost:4173  门户基址
@@ -31,6 +33,9 @@ LOG="var/w9-first-run-${TS}.log"
 
 API_BASE="${APP_BASE:-http://localhost:8000}"
 PORTAL_BASE="${PORTAL_BASE:-http://localhost:4173}"
+# 与 docker-compose.yml 的 `${MINIO_IMAGE:-pgsty/silo:latest}` 保持同一个默认值；export 让 compose 插值一致
+MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:latest}"
+export MINIO_IMAGE
 
 # 判定结果登记：每项一行 "状态|步骤|说明"
 ROWS=()
@@ -197,12 +202,20 @@ do_images() {
     return 0
   fi
   for img in $imgs; do
+    # 本次不启用的服务不必预取：生产口径走外部对象存储时 minio 镜像拉不到也不影响发布
+    if [ "$img" = "$MINIO_IMAGE" ] && ! use_minio; then
+      skip "minio 未启用（外部对象存储口径）：跳过镜像 $img"
+      continue
+    fi
     if docker image inspect "$img" >/dev/null 2>&1; then ok "本地已有：$img"; continue; fi
     if pull_image "$img"; then ok "已拉取：$img"; else bad "拉取失败：$img"; failed=$((failed+1)); fi
   done
   if [ "$failed" -gt 0 ]; then
-    die "$failed 个镜像拉取失败（build 会直接失败，别往下跑）" \
-      "1) 配 registry 加速：/etc/docker/daemon.json 加 registry-mirrors 后重启 docker；2) 或在可出网主机 docker pull/save 后 load；3) 见手册第 7 节「构建阶段拉取超时」"
+    local hint="1) 配 registry 加速：/etc/docker/daemon.json 加 registry-mirrors 后重启 docker；2) 或在可出网主机 docker pull/save 后 load；3) 见手册第 7 节「构建阶段拉取超时」"
+    if printf '%s\n' "$imgs" | grep -qx "$MINIO_IMAGE"; then
+      hint="$hint；4) 对象存储镜像：上游 minio/minio 已停止分发，用 MINIO_IMAGE=<镜像:tag> 换成可用替代（默认已是 pgsty/silo；也可指到企业镜像库 / Ceph RGW 场景改 MINIO=0）"
+    fi
+    die "$failed 个镜像拉取失败（build 会直接失败，别往下跑）" "$hint"
   fi
 }
 
@@ -224,7 +237,11 @@ use_minio() {
   local ep route
   route=$(compose config 2>/dev/null | grep -m1 'STORAGE_ROUTE:' | sed -E 's/^ +STORAGE_ROUTE: //')
   ep=$(compose config 2>/dev/null | grep -m1 'S3_ENDPOINT:' | sed -E 's/^ +S3_ENDPOINT: //')
-  if [ "${route:-object}" = "object" ] && [ -n "$ep" ] && ! printf '%s' "$ep" | grep -q 'localhost\|127.0.0.1'; then
+  # 端点指向 compose 内的 minio 服务（或本机端口）→ 必须起 minio；
+  # 指向别的地址（生产 override 成 Ceph RGW）→ 不起。注意 `http://minio:9000` 是 dev 默认值，
+  # 不能因为「不是 localhost」就判成外部存储（否则 dev 栈会漏起 minio、S4 建桶必然失败）。
+  if [ "${route:-object}" = "object" ] && [ -n "$ep" ] && \
+     ! printf '%s' "$ep" | grep -qE '://(minio|localhost|127\.0\.0\.1)([:/]|$)'; then
     return 1
   fi
   return 0

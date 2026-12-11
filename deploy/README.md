@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | db | `ghcr.io/stac-utils/pgstac` | 5432 | 业务库 + pgSTAC 编目（同库） |
 | redis | `redis:7-alpine` | 6379 | Celery broker |
-| minio | `minio/minio` | 9000 / 9001 | **仅 dev/联调**：三档桶宿主；生产换 Ceph RGW |
+| minio | `${MINIO_IMAGE:-pgsty/silo}` | 9000 / 9001 | **仅 dev/联调**：三档桶宿主；生产换 Ceph RGW。上游 `minio/minio` 已停止分发，故默认用社区维护的 MinIO 分支 SILO，见 W9 手册第 7 节 |
 | api | `backend/` 构建 | 8000 | FastAPI 应用（`/healthz` 探活） |
 | worker | 同 api 镜像 | — | Celery worker：采集 → 检测 → 编目 → 存储链路 |
 | beat | 同 api 镜像 | — | Celery beat：每 5 分钟一轮多源派发 + 每日生命周期迁移 + 每小时水位巡检 |

@@ -139,9 +139,11 @@ PYTHONPATH=.ci_deps python3 -m pytest tests/test_s3_integration.py -v
 
 ### MinIO（dev / compose 联调环境）
 
-- `docker-compose.yml` 已内置 `minio` 服务（`minio/minio`，9000 API /
+- `docker-compose.yml` 已内置 `minio` 服务（`${MINIO_IMAGE:-pgsty/silo}`，9000 API /
   9001 控制台，`MINIO_ROOT_USER=geoadmin`），api / worker 的
   `S3_ENDPOINT` 已指向 `http://minio:9000`（`STORAGE_ROUTE=object`）。
+  镜像说明：上游 `minio/minio` 已停止分发社区镜像，默认改指社区维护的 MinIO 分支
+  SILO；服务名、卷名、端口与健康路由不变，可用 `MINIO_IMAGE` 覆盖（见 W9 手册第 7 节）。
 - 起环境后先建三档桶（幂等）：
 
 ```bash
