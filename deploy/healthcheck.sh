@@ -24,8 +24,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 COMPOSE="${HEALTHCHECK_COMPOSE:-docker compose}"
-API_URL="${HEALTHCHECK_API_URL:-http://localhost:8000/healthz}"
-PORTAL_URL="${HEALTHCHECK_PORTAL_URL:-http://localhost:4173/}"
+API_URL="${HEALTHCHECK_API_URL:-http://localhost:${API_PORT:-8000}/healthz}"
+PORTAL_URL="${HEALTHCHECK_PORTAL_URL:-http://localhost:${PORTAL_PORT:-4173}/}"
 
 command -v curl >/dev/null 2>&1 || { echo "::error::缺少 curl"; exit 1; }
 

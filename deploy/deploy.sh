@@ -72,8 +72,9 @@ step_app() {
 
 step_verify() {
   echo "== 健康验证 =="
-  wait_for "api(/healthz)"     curl -fsS http://localhost:8000/healthz
-  wait_for "portal(:4173)"     curl -fsS -o /dev/null http://localhost:4173/
+  local api_port="${API_PORT:-8000}" portal_port="${PORTAL_PORT:-4173}"
+  wait_for "api(/healthz)"     curl -fsS "http://localhost:${api_port}/healthz"
+  wait_for "portal(:${portal_port})"  curl -fsS -o /dev/null "http://localhost:${portal_port}/"
   docker compose ps api worker beat portal
   echo "RESULT: PASS —— api http://localhost:8000/healthz 与 portal http://localhost:4173 均就绪"
 }

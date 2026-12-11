@@ -61,6 +61,7 @@ bash deploy/w9-first-run.sh               # 真机首跑（前置：Step 0 变�
 
 **Step 0 变量注入与存储映射（先于一切）**
 按 `deploy/env.prod.example` 准备变量，用 compose override 文件（或把 compose 的 `environment` 改成 `${VAR}` 形式）覆盖 dev 字面值。判据：`docker compose config` 输出里 `DATABASE_URL`、`PUBLIC_BASE_URL` 为生产值，不含 `postgres:geodata@db` 这类 dev 凭据。
+宿主机端口同样可覆盖：`API_PORT`（默认 8000）/ `PORTAL_PORT`（默认 4173）在 `docker-compose.yml` 里已是 `${API_PORT:-8000}:8000` 形式，容器内部端口固定不变；改端口时 `PUBLIC_BASE_URL`、`APP_BASE`、`HEALTHCHECK_API_URL` 要指向同一端口。首跑脚本 S0 会先探两个端口：被非本项目容器占用即 FAIL 并给出这条命令，不再等到 S5 才爆 `Bind failed`。
 存储映射不是环境变量堆出来的：`backend/config/storage.yaml` 是权威来源，容器内由 `STORAGE_CONFIG` 指向（compose 默认挂到 `/srv/config/storage.yaml`）。改映射后 `docker compose restart api worker` 即生效，不必重建镜像。
 
 **Step 1 基础设施**
@@ -189,6 +190,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | api / worker / beat 反复重启，日志首行是 `RegistryConfigError` | `sources.yaml` 是否合法、`SOURCES_CONFIG` 指向的文件是否存在且已挂载、镜像是否包含 PyYAML | 修 YAML 或改挂载路径后重启三个服务；先在容器内跑 `python -c "import app.main"` 验证 |
 | worker / beat 日志 `ModuleNotFoundError: yaml` | 镜像未重建（本次发布最常见的漏项） | `docker compose build` 后重建容器 |
 | `portal 首页` FAIL | nginx 容器、`frontend/nginx.conf` 反代目标是否指向 `api:8000` | 重启 portal；api 未起时 portal 首页仍应可开，若不可开先查 nginx |
+| **`Bind for 0.0.0.0:8000 failed: port is already allocated`**（S5 起应用即失败） | `docker ps --filter publish=8000` 看占用者是不是本项目容器 | 非本项目占用 → 改端口重跑：`API_PORT=8010 PORTAL_PORT=4183 PUBLIC_BASE_URL=http://localhost:8010 bash deploy/w9-first-run.sh`（端口在 `docker-compose.yml` 已参数化，容器内部端口不变）；本项目旧容器占用 → `docker compose down` 后重跑即可（S5 本会重建） |
 | `docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata for docker.io` | 发布机出网与 DNS：`getent hosts registry-1.docker.io`、`curl -I https://registry-1.docker.io/v2/`、`docker pull nginx:alpine` 单发试 | 三类处置按序试：① `/etc/docker/daemon.json` 配 `registry-mirrors` 后 `systemctl reload docker`；② 在可出网主机 `docker pull` 后 `docker save`/`load` 或 `docker tag` 到原名；③ 给 dockerd 配代理。修好先用首跑脚本的 S1 预取段验证，再跑 build |
 | **对象存储镜像拉取失败**（`manifest unknown` / `not found` / `denied`） | 栈内已无对象存储容器（W10），出现这张镜像只可能是 override 文件把旧 compose 又加了回来 | 删掉 override 里的 `minio` 服务：存储走 `storage.yaml` 的 file 路线或 object 路线接 Ceph RGW，不需要容器 |
 | 容器运行态 FAIL | `docker compose ps --all --format '{{.Service}}={{.State}}'` | 按退出码定位；OOM 则先看 worker 大批量采集内存 |

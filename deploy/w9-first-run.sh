@@ -19,8 +19,10 @@
 #   STORAGE_CONFIG=<路径>   临时指定映射文件（透传给 S4）
 #   PULL_TIMEOUT=300        单次镜像拉取超时秒数
 #   ALLOW_UNPINNED_PGSTAC=1 允许 pgstac 用 latest（仅 dev；生产禁止）
-#   APP_BASE=http://localhost:8000   API 基址（反代场景改成对外地址）
-#   PORTAL_BASE=http://localhost:4173  门户基址
+#   API_PORT=8000    api 宿主机端口（8000 被占用时改这里，如 8010）
+#   PORTAL_PORT=4173 门户宿主机端口
+#   APP_BASE=http://localhost:8000   API 基址（反代场景改成对外地址，优先于 API_PORT）
+#   PORTAL_BASE=http://localhost:4173  门户基址（优先于 PORTAL_PORT）
 #   ALERT_WEBHOOK_URLS      透传给 deploy/healthcheck.sh
 #
 # 退出码：0 = 首跑通过；1 = 有步骤 FAIL；2 = 前置条件缺失，未开始执行。
@@ -36,8 +38,10 @@ TS="$(date '+%Y%m%d-%H%M%S')"
 mkdir -p var
 LOG="var/w9-first-run-${TS}.log"
 
-API_BASE="${APP_BASE:-http://localhost:8000}"
-PORTAL_BASE="${PORTAL_BASE:-http://localhost:4173}"
+API_PORT="${API_PORT:-8000}"
+PORTAL_PORT="${PORTAL_PORT:-4173}"
+API_BASE="${APP_BASE:-http://localhost:${API_PORT}}"
+PORTAL_BASE="${PORTAL_BASE:-http://localhost:${PORTAL_PORT}}"
 # 存储映射透传：容器内 api 已按 compose 的 STORAGE_ROUTE=file / STORAGE_ROOT=/data 起，
 # 这里只把宿主机显式给出的覆盖项带到 S4（不设则完全按 storage.yaml 生效值）
 for v in STORAGE_ROUTE STORAGE_ROOT STORAGE_CONFIG; do
@@ -185,6 +189,27 @@ preflight_docker() {
       warn "解析结果未见 $k（可能走默认值；PGSTAC_DSN 为空会让 STAC 检索为空）"
     fi
   done
+
+  preflight_ports
+}
+
+# 宿主机端口占用前置检查：端口冲突在 S5 才爆（up 时 Bind failed），尽早暴露成一条判据。
+# 本项目自己的旧容器占端口不算冲突（S5 up 会重建并重绑），别家进程 / 容器占用才算。
+preflight_ports() {
+  local port names own n
+  own="$(compose ps --format '{{.Names}}' 2>/dev/null || true)"
+  for port in "$API_PORT" "$PORTAL_PORT"; do
+    names=$(docker ps --filter "publish=${port}" --format '{{.Names}}' 2>/dev/null | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g')
+    [ -z "$names" ] && { ok "端口 ${port} 空闲"; continue; }
+    # 占用者全是本项目正在跑的容器 → 不算冲突
+    for n in $names; do
+      if ! printf '%s\n' "$own" | grep -qx "$n"; then
+        die "端口 ${port} 已被非本项目容器占用：${names}" \
+          "改端口重跑：API_PORT=8010 PORTAL_PORT=4183 bash deploy/w9-first-run.sh（PUBLIC_BASE_URL 同步）；或先释放占用：docker ps --filter publish=${port} → docker rm -f <容器>"
+      fi
+    done
+    warn "端口 ${port} 由本项目旧容器占用（${names}），S5 up 时会重建并重绑"
+  done
 }
 
 # ---------------------------------------------------------------- Step 1 镜像预取
@@ -298,7 +323,7 @@ do_app() {
   CURRENT_STEP="S5-应用"
   step "S5 起应用服务：api / worker / beat / portal"
   if ! compose up -d api worker beat portal; then
-    die "应用服务启动失败" "compose logs api；日志出现 RegistryConfigError 先修 sources.yaml"
+    die "应用服务启动失败" "报 Bind for 0.0.0.0:${API_PORT} failed = 端口被占（改 API_PORT/PORTAL_PORT 重跑，见手册第 7 节）；否则 compose logs api，RegistryConfigError 先修 sources.yaml，yaml 缺失会 ModuleNotFoundError"
   fi
   local i
   for i in $(seq 1 60); do
