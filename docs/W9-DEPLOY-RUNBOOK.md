@@ -38,7 +38,8 @@
 
 - **代码基线**：远端 `main` 提交与待发布版本一致；CI 三 job（backend / frontend / migrate-smoke）全绿。本地等价门禁 `bash scripts/ci-local.sh`，判据：后端 `pytest tests -q` 不低于 367 passed、前端 `npm test` 与 `npm run build` 通过、退出码 0。
 - **镜像可构建**：`docker compose build` 成功；记录本次四个镜像的 tag（回滚时按 tag 回退）。
-- **pgstac tag 已锁版本**：compose 当前为 `latest`，生产必须换成已评审的具体小版本，且该 tag 与本次迁移兼容。
+- **镜像可得**：发布机能访问 `docker.io` 与 `ghcr.io`（或已配 registry 加速镜像 / 本机已缓存所需镜像）。判据：首跑脚本 S1 会在 build 之前逐个 `docker image inspect` / `docker pull` 并打印结论；`docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata` 基本都是这一条没过。
+- **pgstac tag 已锁版本**：compose 当前为 `latest`，生产必须换成已评审的具体小版本，且该 tag 与本次迁移兼容。 **状态（2026-12-10）：经确认暂保持 `latest`，等版本评审后再锁；生产发布前本条必须转绿，`PROD=1` 跑 `deploy/w9-first-run.sh` 会在此阻断。**
 - **变量齐备**：`deploy/env.prod.example` 列出的每一项都有真实值，且已确认**注入方式生效**（见注意事项 1，`--env-file` 对当前 compose 无效）。
 - **存储就绪**：Ceph RGW endpoint 可达、三档桶名确定、access/secret 已入密钥管理（不落仓库）。
 - **网络与域名**：对外 `PUBLIC_BASE_URL`（https）确定；8000/4173 只经前置反代暴露；5432/6379/9001 不对外。
@@ -49,7 +50,7 @@
 
 ## 2. 首次部署（按序执行；每步有通过判据）
 
-**一键首跑（推荐）**：`deploy/w9-first-run.sh` 把下文 Step 0–6 与发布后验证串成一次执行，逐项打印 `PASS / WARN / SKIP / FAIL`，失败即停并给出手册第 7 节的处置指向；完整日志落在 `var/w9-first-run-<时间戳>.log`。`--preflight` 只做发布前自检（校验运行时、构建上下文、变量注入、磁盘、配置解析），不构建镜像、不起容器。脚本只负责执行与判定，不改动任何步骤语义；脚本与手册冲突时以手册为准并回填修正。
+**一键首跑（推荐）**：`deploy/w9-first-run.sh` 把下文 Step 0–6 与发布后验证串成一次执行，逐项打印 `PASS / WARN / SKIP / FAIL`，失败即停并给出手册第 7 节的处置指向；完整日志落在 `var/w9-first-run-<时间戳>.log`。`--preflight` 只做发布前自检（校验运行时、构建上下文、变量注入、磁盘、配置解析），不构建镜像、不起容器。脚本只负责执行与判定，不改动任何步骤语义；脚本与手册冲突时以手册为准并回填修正。首跑在发布者本机执行，回传口径：退出码 + `var/w9-first-run-<时间戳>.log` 尾部 40 行 + `docker compose ps --all` + `/readyz` 响应体。
 
 ```bash
 bash deploy/w9-first-run.sh --preflight   # T-1 自检，可在无容器的机器上跑
@@ -182,6 +183,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | api / worker / beat 反复重启，日志首行是 `RegistryConfigError` | `sources.yaml` 是否合法、`SOURCES_CONFIG` 指向的文件是否存在且已挂载、镜像是否包含 PyYAML | 修 YAML 或改挂载路径后重启三个服务；先在容器内跑 `python -c "import app.main"` 验证 |
 | worker / beat 日志 `ModuleNotFoundError: yaml` | 镜像未重建（本次发布最常见的漏项） | `docker compose build` 后重建容器 |
 | `portal 首页` FAIL | nginx 容器、`frontend/nginx.conf` 反代目标是否指向 `api:8000` | 重启 portal；api 未起时 portal 首页仍应可开，若不可开先查 nginx |
+| `docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata for docker.io` | 发布机出网与 DNS：`getent hosts registry-1.docker.io`、`curl -I https://registry-1.docker.io/v2/`、`docker pull nginx:alpine` 单发试 | 三类处置按序试：① `/etc/docker/daemon.json` 配 `registry-mirrors` 后 `systemctl reload docker`；② 在可出网主机 `docker pull` 后 `docker save`/`load` 或 `docker tag` 到原名；③ 给 dockerd 配代理。修好先用首跑脚本的 S1 预取段验证，再跑 build |
 | 容器运行态 FAIL | `docker compose ps --all --format '{{.Service}}={{.State}}'` | 按退出码定位；OOM 则先看 worker 大批量采集内存 |
 | `/readyz` 503 | 读 `checks` 三项明细 | 按失败项分别处置：database → 连接串/账号/库；redis → broker；storage → RGW endpoint 与网络 |
 | `/readyz` 200 但 `pgstac=no` | 迁移是否跑过、pgstac schema 是否装载 | 跑 `alembic upgrade head`；确认 pgstac 镜像初始化完成（`information_schema.schemata` 里有 `pgstac`） |
@@ -228,6 +230,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 14. 新端点 `GET /stac/v1/search` 不需改 nginx，但前置网关/WAF 需放行 GET 与 POST 及 `application/geo+json`。
 15. `DEFAULT_CATEGORY_CODE` 必须在分类字典中存在，否则 worker 跳过落盘并告警。
 16. 巡检日志需 logrotate；未配置轮转时 `var/healthcheck.log` 会按日增长。
+17. **发布机必须先解决镜像拉取**：本次首跑实测卡在 S1 构建，`nginx:alpine` 从 `registry-1.docker.io` 拉取 `dial tcp ... i/o timeout`（出网/DNS 问题，不是代码问题）。六张必需镜像：`python:3.12-slim`、`node:20-alpine`、`nginx:alpine`（build 用）、`ghcr.io/stac-utils/pgstac`、`redis:7-alpine`、`minio/minio`（运行用）。
 
 ---
 
