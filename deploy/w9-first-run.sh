@@ -166,7 +166,47 @@ preflight_docker() {
   done
 }
 
-# ---------------------------------------------------------------- Step 1 build
+# ---------------------------------------------------------------- Step 1 镜像预取
+# 需拉取的镜像 = compose 里 image: 的运行时镜像 + 两个 Dockerfile 的 FROM 基础镜像。
+# 目的：把「出网 / registry / 凭据」问题在 build 之前暴露成一条明确判据，
+# 而不是让 docker compose build 在某个 target 上飘出 DeadlineExceeded。
+collect_images() {
+  { compose config 2>/dev/null | grep -E '^ +image: ' | sed -E 's/^ +image: //'
+    grep -hE '^FROM ' backend/Dockerfile frontend/Dockerfile 2>/dev/null \
+      | awk '{print $2}' | grep -E ':' | grep -vE '^-|\$'
+  } | tr -d '"' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g' | grep -v '^$' | sort -u
+}
+
+pull_image() { # 镜像（最多 2 次；超时保护防挂死）
+  local img="$1" i out
+  for i in 1 2; do
+    if out=$(timeout "${PULL_TIMEOUT:-300}" docker pull "$img" 2>&1); then return 0; fi
+    printf '  [..]   %s 第 %s 次拉取失败：%s\n' "$img" "$i" "$(printf '%s' "$out" | tail -1)"
+    [ "$i" -lt 2 ] && sleep 3
+  done
+  return 1
+}
+
+do_images() {
+  CURRENT_STEP="S1-构建"
+  step "S1 构建前置：镜像可得性（出网 / registry / 凭据问题在这里暴露，而不是 build 里飘 DeadlineExceeded）"
+  local imgs img failed=0
+  imgs=$(collect_images)
+  if [ -z "$imgs" ]; then
+    warn "未解析到需拉取的镜像清单（跳过预取；build 阶段仍可能出现 registry 超时）"
+    return 0
+  fi
+  for img in $imgs; do
+    if docker image inspect "$img" >/dev/null 2>&1; then ok "本地已有：$img"; continue; fi
+    if pull_image "$img"; then ok "已拉取：$img"; else bad "拉取失败：$img"; failed=$((failed+1)); fi
+  done
+  if [ "$failed" -gt 0 ]; then
+    die "$failed 个镜像拉取失败（build 会直接失败，别往下跑）" \
+      "1) 配 registry 加速：/etc/docker/daemon.json 加 registry-mirrors 后重启 docker；2) 或在可出网主机 docker pull/save 后 load；3) 见手册第 7 节「构建阶段拉取超时」"
+  fi
+}
+
+# ---------------------------------------------------------------- Step 1 build（续）
 do_build() {
   CURRENT_STEP="S1-构建"
   step "S1 构建镜像（api / worker / beat 为三份独立构建）"
@@ -344,6 +384,7 @@ main() {
     summary
     exit $?
   fi
+  do_images
   do_build
   do_infra
   do_migrate

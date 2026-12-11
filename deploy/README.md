@@ -27,6 +27,7 @@ api / worker / beat / portal 之间的依赖由 compose `depends_on` + healthche
 - Docker 与 compose v2（脚本会检查）。
 - 建桶引导（bootstrap）在 api 镜像内执行，**不要求宿主机 Python 环境**。
 - Alembic 迁移同样在 api 镜像内执行（`alembic` 已在 `backend/requirements.txt`）。
+- 发布机需能访问 `docker.io` 与 `ghcr.io`（或配 registry 加速 / 预置镜像）；拉不动的表现是 `docker compose build` 报 `DeadlineExceeded`，首跑脚本 S1 会在 build 前逐镜像预取并给出结论。
 
 ## 3. 首次部署（dev / 联调）
 
