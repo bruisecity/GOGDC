@@ -12,7 +12,8 @@
 - **W1–W7 全部交付完成**，实际进度大幅超前于设计文档排期日历（W7 排期在 2027-01-04–01-08，实际 2026-11-26 已收口且 CI 绿）。
 - **W8 前置冲刺（P0-1 / P0-2 / P1-3 / P1-4 / P1-5）已完成**：采集层声明式映射 + 协议族抽象 + 源注册表配置化 + 认证插件分离 + STAC 生态对齐。详见 `docs/W8-P0-P1-COLLECT-DECLARATIVE.md`。
 - 远端 `main` 已包含本轮变更（提交以 `git log -1` 为准），CI 三 job（backend / frontend / migrate-smoke）全绿。
-- **W9 发布手册已固化**：`docs/W9-DEPLOY-RUNBOOK.md`——发布前检查表、逐步判据、故障处置、升级回滚与 16 条注意事项；`deploy/README.md` 已指向该手册。
+- **W9 发布手册已固化**：`docs/W9-DEPLOY-RUNBOOK.md`——发布前检查表、逐步判据、故障处置、升级回滚与 18 条注意事项；`deploy/README.md` 已指向该手册。
+- **W9 首跑（真实 Docker 栈）已跑两轮，卡点均已回填**：① 第一轮卡在 `docker compose build` 的 `DeadlineExceeded`（发布机到 `registry-1.docker.io` 出网超时，非代码问题）→ 手册补「镜像可得」检查项、首跑脚本改为 build 前逐镜像预取；② 第二轮预取正常（docker.io / ghcr.io 均通），仅 `minio/minio:latest` 拉不到（上游已停止分发社区镜像）→ compose 默认镜像改 `${MINIO_IMAGE:-pgsty/silo:latest}`（社区维护的 MinIO 分支，服务名/卷名/端口/健康路由不变），本次不启用的镜像在 S1 记 SKIP 而非 FAIL，并修正 `use_minio` 把 dev 默认端点 `http://minio:9000` 误判成外部存储的问题。**首跑仍未走完 S2 之后**（等发布机下一轮实测）。
 - 测试基线：后端 **367 passed / 6 skipped**（W6 基线 273 + 本轮新增 94）；前端 7 项单测 + vite build 通过。
 - 仓库无未推送改动；`.gitignore` 已覆盖 `backend/var/`、`frontend/dist/` 运行产物。
 
@@ -55,7 +56,7 @@
 **W8 之前建议先处理的验证欠账**（不在排期里但影响验收成色）：
 
 - 压测数字（P95 39.84ms、并发 16）是 SQLite+LocalBlobStore 本地口径，只验证 API 层时延预算；**千万级 pgSTAC（设计口径 8,327,144 条 / 1,536 TB）下的 P95 < 1 秒需在真实规模环境复测**。
-- `deploy.sh` 与 `healthcheck.sh` 只做过 `bash -n` + 桩环境端到端（13/13 断言），**未在真实 docker 栈首跑**；首次部署时建议完整走一遍并记录差异。
+- `deploy.sh` 与 `healthcheck.sh` 只做过 `bash -n` + 桩环境端到端（13/13 断言），**未在真实 docker 栈首跑**；W9 首跑脚本已在真实主机跑了两轮但都止步 S1（出网 / 镜像），S2 之后的步骤仍待实测。
 - compose 内 pgstac 镜像当前用 `latest`，生产前按 `deploy/README.md` 第 4 节锁定具体小版本 tag。
 
 ## 五、踩过的坑（按严重度）
