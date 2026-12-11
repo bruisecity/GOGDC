@@ -19,10 +19,10 @@
 #   STORAGE_CONFIG=<路径>   临时指定映射文件（透传给 S4）
 #   PULL_TIMEOUT=300        单次镜像拉取超时秒数
 #   ALLOW_UNPINNED_PGSTAC=1 允许 pgstac 用 latest（仅 dev；生产禁止）
-#   API_PORT=8000    api 宿主机端口（8000 被占用时改这里，如 8010）
-#   PORTAL_PORT=4173 门户宿主机端口
-#   APP_BASE=http://localhost:8000   API 基址（反代场景改成对外地址，优先于 API_PORT）
-#   PORTAL_BASE=http://localhost:4173  门户基址（优先于 PORTAL_PORT）
+#   API_PORT=8010    api 宿主机端口（Portainer 等占用 8000，默认已让开；再冲突改这里，如 8020）
+#   PORTAL_PORT=4183 门户宿主机端口（再冲突改这里，如 4193）
+#   APP_BASE=http://localhost:8010   API 基址（反代场景改成对外地址，优先于 API_PORT）
+#   PORTAL_BASE=http://localhost:4183  门户基址（优先于 PORTAL_PORT）
 #   ALERT_WEBHOOK_URLS      透传给 deploy/healthcheck.sh
 #
 # 退出码：0 = 首跑通过；1 = 有步骤 FAIL；2 = 前置条件缺失，未开始执行。
@@ -38,8 +38,8 @@ TS="$(date '+%Y%m%d-%H%M%S')"
 mkdir -p var
 LOG="var/w9-first-run-${TS}.log"
 
-API_PORT="${API_PORT:-8000}"
-PORTAL_PORT="${PORTAL_PORT:-4173}"
+API_PORT="${API_PORT:-8010}"
+PORTAL_PORT="${PORTAL_PORT:-4183}"
 API_BASE="${APP_BASE:-http://localhost:${API_PORT}}"
 PORTAL_BASE="${PORTAL_BASE:-http://localhost:${PORTAL_PORT}}"
 # 存储映射透传：容器内 api 已按 compose 的 STORAGE_ROUTE=file / STORAGE_ROOT=/data 起，

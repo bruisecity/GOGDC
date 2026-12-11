@@ -27,10 +27,10 @@
 
 - `db`（`ghcr.io/stac-utils/pgstac`）5432 —— 业务库 + pgSTAC 编目同库
 - `redis`（`redis:7-alpine`）6379 —— Celery broker
-- `api`（`backend/` 构建）8000 —— FastAPI，`/healthz` 与 `/readyz`
+- `api`（`backend/` 构建）8000 —— FastAPI，`/healthz` 与 `/readyz`（宿主机映射 **8010**）
 - `worker`（同 api 镜像）—— 采集 → 检测 → 编目 → 存储
 - `beat`（同 api 镜像）—— 每 300s 一轮派发、每 3600s 水位巡检、每 86400s 生命周期迁移
-- `portal`（`frontend/` 构建）4173 —— nginx 托管 SPA，`/api` 与 `/stac` 反代到 `api:8000`
+- `portal`（`frontend/` 构建）80 —— nginx 托管 SPA，`/api` 与 `/stac` 反代到 `api:8000`（宿主机映射 **4183**）
 
 **没有对象存储容器**：热/温/冷是三个卷（`storage_hot` / `storage_warm` / `storage_cold`），分别挂到 api 与 worker 的 `/data/{hot,warm,cold}`，映射写在 `backend/config/storage.yaml`。生产换成独立磁盘或共享存储时，改该配置的 `local.root` / `local.dirs`（绝对路径视为独立挂载点），或把 `route` 改成 `object` 指向 Ceph RGW。
 
@@ -44,7 +44,7 @@
 - **pgstac tag 已锁版本**：compose 当前为 `latest`，生产必须换成已评审的具体小版本，且该 tag 与本次迁移兼容。 **状态（2026-12-10）：经确认暂保持 `latest`，等版本评审后再锁；生产发布前本条必须转绿，`PROD=1` 跑 `deploy/w9-first-run.sh` 会在此阻断。**
 - **变量齐备**：`deploy/env.prod.example` 列出的每一项都有真实值，且已确认**注入方式生效**（见注意事项 1，`--env-file` 对当前 compose 无效）。
 - **存储落点已定**：`backend/config/storage.yaml` 里 route 与三档映射已按本次部署形态填好（dev/file：三个卷目录；生产/object：RGW endpoint + 三档桶名）。判据：`python -m app.tools.storage_check` 打印的「生效映射」与部署形态一致，每档来源标签为 `config` 或预期覆盖的 `env:XXX`。
-- **网络与域名**：对外 `PUBLIC_BASE_URL`（https）确定；8000/4173 只经前置反代暴露；5432/6379 不对外。
+- **网络与域名**：对外 `PUBLIC_BASE_URL`（https）确定；8010/4183 只经前置反代暴露；5432/6379 不对外。
 - **发布前基线备份**：对业务库做一次 `pg_dump` 并异机留存，作为回滚兜底（不依赖演练脚本）。
 - **回滚预案**：上一版四镜像 tag 可用；本次若含迁移，写明 `alembic downgrade` 目标 revision 与评估结论。
 
@@ -61,7 +61,7 @@ bash deploy/w9-first-run.sh               # 真机首跑（前置：Step 0 变�
 
 **Step 0 变量注入与存储映射（先于一切）**
 按 `deploy/env.prod.example` 准备变量，用 compose override 文件（或把 compose 的 `environment` 改成 `${VAR}` 形式）覆盖 dev 字面值。判据：`docker compose config` 输出里 `DATABASE_URL`、`PUBLIC_BASE_URL` 为生产值，不含 `postgres:geodata@db` 这类 dev 凭据。
-宿主机端口同样可覆盖：`API_PORT`（默认 8000）/ `PORTAL_PORT`（默认 4173）在 `docker-compose.yml` 里已是 `${API_PORT:-8000}:8000` 形式，容器内部端口固定不变；改端口时 `PUBLIC_BASE_URL`、`APP_BASE`、`HEALTHCHECK_API_URL` 要指向同一端口。首跑脚本 S0 会先探两个端口：被非本项目容器占用即 FAIL 并给出这条命令，不再等到 S5 才爆 `Bind failed`。
+宿主机端口同样可覆盖：`API_PORT`（默认 **8010**）/ `PORTAL_PORT`（默认 **4183**）在 `docker-compose.yml` 里已是 `${API_PORT:-8010}:8000` 形式，容器内部端口固定不变；改端口时 `PUBLIC_BASE_URL`、`APP_BASE`、`HEALTHCHECK_API_URL` 要指向同一端口。首跑脚本 S0 会先探两个端口：被非本项目容器占用即 FAIL 并给出这条命令，不再等到 S5 才爆 `Bind failed`。
 存储映射不是环境变量堆出来的：`backend/config/storage.yaml` 是权威来源，容器内由 `STORAGE_CONFIG` 指向（compose 默认挂到 `/srv/config/storage.yaml`）。改映射后 `docker compose restart api worker` 即生效，不必重建镜像。
 
 **Step 1 基础设施**
@@ -101,7 +101,7 @@ bash deploy/deploy.sh verify        # 探 /healthz + :4173，并打印 docker co
 
 **Step 5 就绪验收（真正的上线门禁）**
 ```bash
-curl -fsS http://localhost:8000/readyz
+curl -fsS http://localhost:8010/readyz
 ```
 判据：HTTP 200 且 `status=ok`，并逐项看 `checks`：
 - `database`：`select1=ok` 且 `pgstac=yes`
@@ -126,8 +126,8 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | 存储落点 | file 路线：三个 compose 卷挂在 `/data/{hot,warm,cold}` | object 路线：`storage.yaml` 的 `route: object` + RGW endpoint/三档桶；或 file 路线改挂独立磁盘 / 共享存储（`local.dirs` 用绝对路径） |
 | 变量注入 | `environment` 硬编码字面值 | override 文件或 `${VAR}` 占位（`--env-file` 对字面值无效） |
 | pgstac 镜像 | `latest` | 锁定具体小版本 tag |
-| 端口 | 5432/6379/8000/4173 全暴露 | 仅保留反代入口；db/redis 不对公网暴露 |
-| 对外地址 | `PUBLIC_BASE_URL=http://localhost:8000` | https 域名（门户对外地址），STAC 链接与下载入口都取它 |
+| 端口 | 5432/6379/8010/4183 全暴露 | 仅保留反代入口；db/redis 不对公网暴露 |
+| 对外地址 | `PUBLIC_BASE_URL=http://localhost:8010` | https 域名（门户对外地址），STAC 链接与下载入口都取它 |
 | 巡检 | 默认 11 项 | 项数不变（storage 一项按 route 自动换判据） |
 | 重启策略 | 未设 `restart:` | 建议 `restart: unless-stopped`（当前崩溃后不会自动拉起） |
 | 备份 | 演练脚本按需跑 | 定期低峰演练 + `pg_dump` 产物异地归档 |
@@ -155,9 +155,9 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 
 | 验证项 | 命令 / 动作 | 通过标准 |
 | --- | --- | --- |
-| 进程存活 | `curl -fsS http://localhost:8000/healthz` | 200，`status=ok`，`env=prod` |
-| 依赖就绪 | `curl -fsS http://localhost:8000/readyz` | 200，`database` 含 `pgstac=yes`、`redis` 含 `ping=pong`、`storage` file 路线三档 ok / object 路线 status <500 |
-| 门户可用 | 浏览器打开 `http://localhost:4173/` 与 `#/console` | 页面渲染，八面板可打开，无接口报错 |
+| 进程存活 | `curl -fsS http://localhost:8010/healthz` | 200，`status=ok`，`env=prod` |
+| 依赖就绪 | `curl -fsS http://localhost:8010/readyz` | 200，`database` 含 `pgstac=yes`、`redis` 含 `ping=pong`、`storage` file 路线三档 ok / object 路线 status <500 |
+| 门户可用 | 浏览器打开 `http://localhost:4183/` 与 `#/console` | 页面渲染，八面板可打开，无接口报错 |
 | STAC 发现链 | `curl -s http://<portal>/stac/v1/` | `links` 含 `rel=search` 的 POST 与 GET，media type `application/geo+json` |
 | 生态接入 | pystac-client 指向 `http://<portal>/stac/v1` 做一次 `search` | 返回 FeatureCollection；条目 `assets` 的 href 可下载 |
 | 采集通道 | `POST /harvest/dispatch/run` 或等 beat 300s 一轮；`GET /harvest/dispatch/status` | `active_sources = ["usgs","gbif","esa"]`，健康度可查，失败分类有值 |
@@ -190,7 +190,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | api / worker / beat 反复重启，日志首行是 `RegistryConfigError` | `sources.yaml` 是否合法、`SOURCES_CONFIG` 指向的文件是否存在且已挂载、镜像是否包含 PyYAML | 修 YAML 或改挂载路径后重启三个服务；先在容器内跑 `python -c "import app.main"` 验证 |
 | worker / beat 日志 `ModuleNotFoundError: yaml` | 镜像未重建（本次发布最常见的漏项） | `docker compose build` 后重建容器 |
 | `portal 首页` FAIL | nginx 容器、`frontend/nginx.conf` 反代目标是否指向 `api:8000` | 重启 portal；api 未起时 portal 首页仍应可开，若不可开先查 nginx |
-| **`Bind for 0.0.0.0:8000 failed: port is already allocated`**（S5 起应用即失败） | `docker ps --filter publish=8000` 看占用者是不是本项目容器 | 非本项目占用 → 改端口重跑：`API_PORT=8010 PORTAL_PORT=4183 PUBLIC_BASE_URL=http://localhost:8010 bash deploy/w9-first-run.sh`（端口在 `docker-compose.yml` 已参数化，容器内部端口不变）；本项目旧容器占用 → `docker compose down` 后重跑即可（S5 本会重建） |
+| **`Bind for 0.0.0.0:<宿主端口> failed: port is already allocated`**（S5 起应用即失败） | `docker ps --filter publish=<宿主端口>` 看占用者是不是本项目容器 | 非本项目占用（如 Portainer EE 占 8000、9000、9443）→ 换端口重跑：`API_PORT=8020 PORTAL_PORT=4193 bash deploy/w9-first-run.sh`（容器内部端口不变）；本项目旧容器占用 → `docker compose down` 后重跑即可（S5 本会重建） |
 | `docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata for docker.io` | 发布机出网与 DNS：`getent hosts registry-1.docker.io`、`curl -I https://registry-1.docker.io/v2/`、`docker pull nginx:alpine` 单发试 | 三类处置按序试：① `/etc/docker/daemon.json` 配 `registry-mirrors` 后 `systemctl reload docker`；② 在可出网主机 `docker pull` 后 `docker save`/`load` 或 `docker tag` 到原名；③ 给 dockerd 配代理。修好先用首跑脚本的 S1 预取段验证，再跑 build |
 | **对象存储镜像拉取失败**（`manifest unknown` / `not found` / `denied`） | 栈内已无对象存储容器（W10），出现这张镜像只可能是 override 文件把旧 compose 又加了回来 | 删掉 override 里的 `minio` 服务：存储走 `storage.yaml` 的 file 路线或 object 路线接 Ceph RGW，不需要容器 |
 | 容器运行态 FAIL | `docker compose ps --all --format '{{.Service}}={{.State}}'` | 按退出码定位；OOM 则先看 worker 大批量采集内存 |

@@ -35,7 +35,7 @@ cp .env.example .env
 docker compose up -d db redis      # pgstac + redis（schema 经 Alembic 落库，见下）
 cd backend && DATABASE_URL=postgresql+psycopg://postgres:geodata@localhost:5432/geodata \
   alembic upgrade head             # 初始化 schema（开发/CI/生产同一迁移路径）
-docker compose up api              # http://localhost:8000/healthz
+docker compose up api              # http://localhost:8010/healthz
 # 本地裸跑（不建镜像）：
 cd backend && pip install -r requirements.txt
 uvicorn app.main:app --reload

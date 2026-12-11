@@ -13,10 +13,10 @@
 | --- | --- | --- | --- |
 | db | `ghcr.io/stac-utils/pgstac` | 5432 | 业务库 + pgSTAC 编目（同库） |
 | redis | `redis:7-alpine` | 6379 | Celery broker |
-| api | `backend/` 构建 | 8000 | FastAPI 应用（`/healthz` 探活） |
+| api | `backend/` 构建 | 8010（容器内 8000） | FastAPI 应用（`/healthz` 探活） |
 | worker | 同 api 镜像 | — | Celery worker：采集 → 检测 → 编目 → 存储链路 |
 | beat | 同 api 镜像 | — | Celery beat：每 5 分钟一轮多源派发 + 每日生命周期迁移 + 每小时水位巡检 |
-| portal | `frontend/` 构建 | 4173 | 门户 + 中台前端（nginx 托管，`/api` `/stac` 反代到 api） |
+| portal | `frontend/` 构建 | 4183（容器内 80） | 门户 + 中台前端（nginx 托管，`/api` `/stac` 反代到 api） |
 
 **存储没有独立服务**：热/温/冷三档是三个卷（`storage_hot` / `storage_warm` / `storage_cold`），分别挂到 api 与 worker 的 `/data/{hot,warm,cold}`；档位到目录的映射写在 `backend/config/storage.yaml`（挂载进容器，路径 `/srv/config/storage.yaml`）。为什么不用 MinIO 容器见 `docs/W9-DEPLOY-RUNBOOK.md` 注意事项 18。
 
@@ -52,7 +52,7 @@ bash deploy/deploy.sh       # 全流程一键编排
    file 路线建目录，object 路线建桶；映射与来源标签由 `backend/config/storage.yaml`
    决定，可用 `STORAGE_ROUTE` / `STORAGE_ROOT` / `STORAGE_DIR` 等临时覆盖。
 4. **app**：`docker compose up -d api worker beat portal`，随后 **verify**：
-   `curl http://localhost:8000/healthz` 与门户 `http://localhost:4173` 探活。
+   `curl http://localhost:8010/healthz` 与门户 `http://localhost:4183` 探活。
 
 部署完成后的验收口径（对应 W7 验收）：
 
