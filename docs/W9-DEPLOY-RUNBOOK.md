@@ -115,7 +115,7 @@ curl -fsS http://localhost:8010/readyz
 crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 30 8 * * * cd /opt/GOGDC && ALERT_WEBHOOK_URLS=<...> bash deploy/healthcheck.sh >> var/healthcheck.log 2>&1
 ```
-判据：手动执行 `bash deploy/healthcheck.sh` 输出 `RESULT: PASS`、退出码 0（默认 11 项：db / redis / storage 三档可写 / api / portal + 6 个容器运行态）。
+判据：手动执行 `bash deploy/healthcheck.sh` 输出 `RESULT: PASS`、退出码 0（默认 12 项：db / redis / storage 三档可写 / api / portal 首页 / portal 反代 `/api` + 6 个容器运行态）。
 
 ---
 
@@ -128,7 +128,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | pgstac 镜像 | `latest` | 锁定具体小版本 tag |
 | 端口 | 5432/6379/8010/4183 全暴露 | 仅保留反代入口；db/redis 不对公网暴露 |
 | 对外地址 | `PUBLIC_BASE_URL=http://localhost:8010` | https 域名（门户对外地址），STAC 链接与下载入口都取它 |
-| 巡检 | 默认 11 项 | 项数不变（storage 一项按 route 自动换判据） |
+| 巡检 | 默认 12 项 | 项数不变（storage 一项按 route 自动换判据；`portal 反代 /api` 抓半挂） |
 | 重启策略 | 未设 `restart:` | 建议 `restart: unless-stopped`（当前崩溃后不会自动拉起） |
 | 备份 | 演练脚本按需跑 | 定期低峰演练 + `pg_dump` 产物异地归档 |
 
@@ -162,7 +162,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | 生态接入 | pystac-client 指向 `http://<portal>/stac/v1` 做一次 `search` | 返回 FeatureCollection；条目 `assets` 的 href 可下载 |
 | 采集通道 | `POST /harvest/dispatch/run` 或等 beat 300s 一轮；`GET /harvest/dispatch/status` | `active_sources = ["usgs","gbif","esa"]`，健康度可查，失败分类有值 |
 | 存储链路 | 触发一次采集后查三档落点：file 看 `/data/hot` 下对象文件，object 看桶内对象；再 `GET /api/...` 下载链接 | 对象落对应档、下载链接取 `PUBLIC_BASE_URL` 前缀且可访问 |
-| 巡检 | `bash deploy/healthcheck.sh` | `RESULT: PASS`，exit 0（11 项） |
+| 巡检 | `bash deploy/healthcheck.sh` | `RESULT: PASS`，exit 0（12 项） |
 | 备份演练 | `bash backend/scripts/backup/backup_restore_drill.sh "<dsn>"` | 输出 `RESULT: PASS` |
 | 压测（可选） | `backend/scripts/loadtest.py` | 记录 P95 与下载并发；口径限制见 `docs/W7-CONSOLE-PERF-BACKUP.md` |
 
@@ -170,7 +170,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 
 ## 6. 日常运维
 
-- **巡检**：每日 `30 8 * * *` 一轮（`deploy/healthcheck.crontab`）；默认 11 项 = 5 项探活（db / redis / storage 三档可写 / api / portal）+ 6 个容器运行态。
+- **巡检**：每日 `30 8 * * *` 一轮（`deploy/healthcheck.crontab`）；默认 12 项 = 6 项探活（db / redis / storage 三档可写 / api / portal 首页 / portal 反代 `/api`）+ 6 个容器运行态。
 - **告警**：`ALERT_WEBHOOK_URLS` 逗号分隔多路，逐路独立送达；每路上限 `ALERT_WEBHOOK_RETRIES`（默认 3）次，重试间隔为 `0.5s × 已失败次数`（默认 3 次时实际只等 0.5s、1s），HTTP 2xx 视为送达成功，单次超时 `ALERT_WEBHOOK_TIMEOUT`（默认 10s）。未配 webhook 时仅落日志，**巡检失败不会通知任何人**。
 - **全通过也通知**：`HEALTHCHECK_NOTIFY_OK=1` 才会发 `deploy-healthcheck-pass` 事件。
 - **日志**：巡检写 `var/healthcheck.log`，需接 logrotate 或定期清理；应用日志走 `docker compose logs <svc>`。
@@ -199,6 +199,7 @@ bash deploy/diag.sh worker beat  # 指定服务
 | api / worker / beat 反复重启，日志首行是 `RegistryConfigError` | `sources.yaml` 是否合法、`SOURCES_CONFIG` 指向的文件是否存在且已挂载、镜像是否包含 PyYAML | 修 YAML 或改挂载路径后重启三个服务；先在容器内跑 `python -c "import app.main"` 验证 |
 | worker / beat 日志 `ModuleNotFoundError: yaml` | 镜像未重建（本次发布最常见的漏项） | `docker compose build` 后重建容器 |
 | `portal 首页` FAIL | nginx 容器、`frontend/nginx.conf` 反代目标是否指向 `api:8000` | 重启 portal；api 未起时 portal 首页仍应可开，若不可开先查 nginx |
+| **门户 `/api`、`/stac` 返回 502，但直连 api `/readyz` 正常** | `docker ps` 看 `portal` 与 `api` 的启动时间是否差很多；`docker compose logs --tail=20 portal` 若报 `connect() failed ... api:8000` 即上游解析过期 | 成因：nginx 对静态 upstream **只在启动时解析一次** DNS，api 容器重建换了 IP，portal 还在打旧地址。已结构性修复：`frontend/nginx.conf` 改用 `resolver 127.0.0.11 valid=10s` + 变量式 `proxy_pass http://$api_upstream$request_uri`，api 重建后 ≤10s 自愈。**未重建 portal 的旧镜像仍是老配置**：应急 `docker compose restart portal`，彻底解法 `docker compose build portal && docker compose up -d portal` |
 | **`Bind for 0.0.0.0:<宿主端口> failed: port is already allocated`**（S5 起应用即失败） | `docker ps --filter publish=<宿主端口>` 看占用者是不是本项目容器 | 非本项目占用（如 Portainer EE 占 8000、9000、9443）→ 换端口重跑：`API_PORT=8020 PORTAL_PORT=4193 bash deploy/w9-first-run.sh`（容器内部端口不变）；本项目旧容器占用 → `docker compose down` 后重跑即可（S5 本会重建） |
 | `docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata for docker.io` | 发布机出网与 DNS：`getent hosts registry-1.docker.io`、`curl -I https://registry-1.docker.io/v2/`、`docker pull nginx:alpine` 单发试 | 三类处置按序试：① `/etc/docker/daemon.json` 配 `registry-mirrors` 后 `systemctl reload docker`；② 在可出网主机 `docker pull` 后 `docker save`/`load` 或 `docker tag` 到原名；③ 给 dockerd 配代理。修好先用首跑脚本的 S1 预取段验证，再跑 build |
 | **对象存储镜像拉取失败**（`manifest unknown` / `not found` / `denied`） | 栈内已无对象存储容器（W10），出现这张镜像只可能是 override 文件把旧 compose 又加了回来 | 删掉 override 里的 `minio` 服务：存储走 `storage.yaml` 的 file 路线或 object 路线接 Ceph RGW，不需要容器 |
@@ -244,7 +245,7 @@ bash deploy/diag.sh worker beat  # 指定服务
 9. `SOURCES_CONFIG` 一旦设置，必须指向容器内真实存在的文件；写成宿主机路径又没挂载 = api/worker/beat 全部起不来。
 10. 迁移只用 Alembic；pgstac 镜像把数据库级 `search_path` 设为 `pgstac, public`，手工 DDL 会建到错误 schema（W7 已用三层修复，勿回退）。
 11. api / worker / beat / portal 必须**同版本发布**：beat 的周期任务签名与 worker 消费端要求一致，混版本会出现任务不被消费；pgstac 生产锁 tag，`latest` 只留给 dev。
-12. 巡检固定 11 项（storage 一项按 route 自动换判据）；`ALERT_WEBHOOK_URLS` 不配则失败只落日志，**不会告警**。
+12. 巡检固定 12 项（storage 一项按 route 自动换判据；`portal 反代 /api` 一项专抓「门户首页 200、反代 502」的半挂状态）；`ALERT_WEBHOOK_URLS` 不配则失败只落日志，**不会告警**。
 13. 备份演练是「DROP 全部业务表后恢复」，属破坏性操作；生产演练与 `pg_dump` 异地归档是两件事，都要做。
 14. 新端点 `GET /stac/v1/search` 不需改 nginx，但前置网关/WAF 需放行 GET 与 POST 及 `application/geo+json`。
 15. `DEFAULT_CATEGORY_CODE` 必须在分类字典中存在，否则 worker 跳过落盘并告警。
@@ -305,7 +306,7 @@ bash deploy/diag.sh worker beat  # 指定服务
 - [ ] 门户首页与 `#/console` 可开
 - [ ] STAC 落地页 `rel=search`（POST + GET）存在
 - [ ] pystac-client 检索成功（或记录为待真机验证）
-- [ ] `bash deploy/healthcheck.sh` → `RESULT: PASS`（11 项）
+- [ ] `bash deploy/healthcheck.sh` → `RESULT: PASS`（12 项）
 - [ ] crontab 已装，`var/healthcheck.log` 可写且已纳入轮转
 - [ ] 备份演练 / 压测按计划排期，未执行项已记录
 
@@ -328,7 +329,7 @@ bash deploy/diag.sh worker beat  # 指定服务
 - 生效存储映射（`python -m app.tools.storage_check`）：
   `路线 file（来源 env:STORAGE_ROUTE）`、`热 geodata-hot(config) → dir:/data/hot`、`温 → dir:/data/warm`、`冷 → dir:/data/cold`，`RESULT: PASS`。
 - 容器态：`api / beat / db / portal / redis / worker` 全部 `running`；端口独占：`gogdc-api-1 0.0.0.0:8010->8000`、`gogdc-portal-1 0.0.0.0:4183->80`。
-- `bash deploy/healthcheck.sh` → `巡检结果: 11/11 项通过，0 项故障` / `RESULT: PASS`（db、redis、storage 三档可写、`api /healthz`、portal 首页 + 六个容器运行态）。
+- `bash deploy/healthcheck.sh` → `巡检结果: 11/11 项通过，0 项故障` / `RESULT: PASS`（当时口径 11 项；现巡检为 12 项，新增 `portal 反代 /api`。db、redis、storage 三档可写、`api /healthz`、portal 首页 + 六个容器运行态）。
 
 **尚未实测（不要当成已验证）**：crontab 装机与 `var/healthcheck.log` 轮转、`pg_dump` 异机留存、pystac-client 外部检索、备份演练与压测、Ceph RGW 生产接入——这几项属发布后动作，首跑只覆盖到服务可用与巡检通过。
 

@@ -26,6 +26,9 @@ cd "$ROOT"
 COMPOSE="${HEALTHCHECK_COMPOSE:-docker compose}"
 API_URL="${HEALTHCHECK_API_URL:-http://localhost:${API_PORT:-8010}/healthz}"
 PORTAL_URL="${HEALTHCHECK_PORTAL_URL:-http://localhost:${PORTAL_PORT:-4183}/}"
+# 门户反代链路单独探活：nginx 上游解析失效（api 重建换 IP）时，门户首页仍是 200，
+# 但 /api、/stac 全 502 —— 只探首页会把这种半挂状态判成健康（W9 首跑第 5 轮实测）。
+PORTAL_PROXY_URL="${HEALTHCHECK_PORTAL_PROXY_URL:-http://localhost:${PORTAL_PORT:-4183}/api/healthz}"
 
 command -v curl >/dev/null 2>&1 || { echo "::error::缺少 curl"; exit 1; }
 
@@ -101,6 +104,7 @@ check "redis ping"           bash -c "$COMPOSE exec -T redis redis-cli ping | gr
 check "storage 三档可写"   $COMPOSE exec -T api python -m app.tools.storage_check --probe
 check "api /healthz"         curl -fsS "$API_URL"
 check "portal 首页"         curl -fsS -o /dev/null "$PORTAL_URL"
+check "portal 反代 /api"    curl -fsS -o /dev/null "$PORTAL_PROXY_URL"
 
 # 容器运行态：预期服务应全部出现在 `compose ps --status running` 清单里
 EXPECTED_SERVICES=(db redis api worker beat portal)

@@ -391,7 +391,7 @@ do_stac() {
   step "S8 STAC 发现链（rel=search + GET /search）"
   local landing code
   if ! landing=$(curl -fsS "${PORTAL_BASE}/stac/v1/"); then
-    die "STAC 落地页不可访问" "nginx /stac/ 反代；api 是否挂载 stac 路由"
+    die "STAC 落地页不可访问（502 = 反代上游不通）" "502 且 api /readyz 正常 → portal 的 nginx 上游 IP 过期（api 重建过），restart portal 或重建门户镜像（新配置用 resolver 自动重解析，见手册第 7 节 502 行）；非 502 则查 nginx /stac/ 反代与 api 是否挂 stac 路由"
   fi
   if printf '%s' "$landing" | grep -q 'rel[^a-z]'; then
     if printf '%s' "$landing" | grep -q '"search"'; then ok "落地页含 rel=search"; else die "落地页缺少 rel=search（pystac-client / eodag 发现链会断）" "检查 P1-5 是否生效"; fi

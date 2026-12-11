@@ -91,12 +91,13 @@ bash deploy/deploy.sh       # 全流程一键编排
 
 `deploy/healthcheck.sh`：部署环境巡检 + 故障告警，可手动运行，也可经 crontab 每日调度。
 
-**巡检项**（默认 11 项，与部署形态一一对应）：
+**巡检项**（默认 12 项，与部署形态一一对应；`portal 反代 /api` 专抓"首页 200 但反代 502"这种半挂状态）：
 
 - db：`pg_isready`（经 compose exec）；redis：`ping` 应答 PONG
 - storage：`python -m app.tools.storage_check --probe` —— 三档落点写读删自检
   （file 路线查目录可写，object 路线查桶可用；目录被删/盘满/只读挂载都会在这里暴露）
-- api：`/healthz` HTTP 探活；portal：门户首页 HTTP 探活
+- api：`/healthz` HTTP 探活；portal：门户首页 HTTP 探活；portal 反代：`/api/healthz` HTTP 探活
+  （nginx 上游解析过期（api 重建换 IP）时首页仍 200、`/api` `/stac` 全 502，这一项专门抓这种半挂）
 - 容器运行态：db/redis/api/worker/beat/portal 全部在运行（共 6 项）。
   运行≠健康：应用层水位巡检由 beat 内置的每小时任务覆盖（W5），本脚本补的是基础设施层与存储落点。
 
