@@ -105,15 +105,30 @@ check "portal 首页"         curl -fsS -o /dev/null "$PORTAL_URL"
 # 容器运行态：预期服务应全部出现在 `compose ps --status running` 清单里
 EXPECTED_SERVICES=(db redis api worker beat portal)
 running=$( $COMPOSE ps --status running --format '{{.Service}}' 2>&1 )
+missing=()
 for s in "${EXPECTED_SERVICES[@]}"; do
   CHECKED+=("容器运行态:$s")
   if printf '%s\n' "$running" | grep -qx "$s"; then
     echo "  [ok]   容器运行态:$s"
   else
     echo "  [FAIL] 容器运行态:$s — 未在运行清单中"
-    FAILURES+=("容器运行态:$s 未在运行（$($COMPOSE ps --all --format '{{.Service}}={{.State}}' 2>/dev/null | tr '\n' ' ' ))")
+    missing+=("$s")
+    FAILURES+=("容器运行态:$s 未在运行")
   fi
 done
+
+# 容器未运行时，"未在运行"这四个字没法定位问题：直接把该服务的退出码与最后几行日志打出来。
+# （worker / beat 常见三类：celery 入口导入失败、broker 连不上、命令拼错，日志首行就能区分）
+if [ "${#missing[@]}" -gt 0 ]; then
+  echo "---- 未运行服务明细 ----"
+  $COMPOSE ps --all --format '{{.Service}}={{.State}}={{.Status}}' 2>/dev/null | sed 's/^/  /' || true
+  for s in "${missing[@]}"; do
+    echo "  ---- $s 最后 20 行日志 ----"
+    $COMPOSE logs --tail=20 "$s" 2>&1 | sed 's/^/  /' || true
+  done
+  echo "  ---- 处置：docker compose logs <服务> 看首行异常；worker/beat 是同一 celery_app，"
+  echo "       导入失败 / broker 不通 / 命令拼错三类可由日志首行区分（见 runbook 第 7 节）----"
+fi
 
 total=${#CHECKED[@]}
 fail=${#FAILURES[@]}

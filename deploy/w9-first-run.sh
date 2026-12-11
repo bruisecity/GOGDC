@@ -333,7 +333,21 @@ do_app() {
     fi
     sleep 2
   done
-  ok "运行中的服务：$(compose ps --status running --format '{{.Service}}' 2>/dev/null | tr '\n' ' ')"
+  local running missing="" svc
+  running=$(compose ps --status running --format '{{.Service}}' 2>/dev/null || true)
+  for svc in api worker beat portal; do
+    printf '%s\n' "$running" | grep -qx "$svc" || missing="${missing} ${svc}"
+  done
+  if [ -n "$missing" ]; then
+    printf '  未运行服务:%s\n' "$missing"
+    compose ps --all --format '{{.Service}}={{.State}}={{.Status}}' 2>/dev/null || true
+    for svc in $missing; do
+      printf -- '---- %s 最后 20 行日志 ----\n' "$svc"
+      compose logs --tail=20 "$svc" 2>&1 || true
+    done
+    die "应用服务未全部运行（${missing# }）" "看上面各服务日志首行：celery 入口导入失败 / broker 连不上 / 命令拼错；对应处置见手册第 7 节「worker/beat 未在运行」"
+  fi
+  ok "运行中的服务：$(printf '%s' "$running" | tr '\n' ' ')"
 }
 
 # ---------------------------------------------------------------- Step 6 验收
