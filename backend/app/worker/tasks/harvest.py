@@ -28,7 +28,7 @@ from ...models import DataSource, DatasetCategory, HarvestTask
 from ...services.dispatch_service import run_dispatch_round
 from ...services.pipeline import run_collect_pipeline
 from ...services.sources import build_adapter
-from ...services.storage import LocalBlobStore
+from ...services.tiering import default_store
 from ...services.usgs import HarvestItem
 
 
@@ -113,9 +113,10 @@ def _run_source_harvest(task_id: int, max_items: int = 10) -> dict:
             db,
             task_id,
             client,
-            LocalBlobStore(settings.storage_dir),
+            default_store("热"),  # 落点由 storage.yaml / 环境变量决定的生效热档
             download_payload,
             category_id=category.id,
+            # 逻辑桶名（本地路线下只是库内标签，决定对象归属热档）
             bucket_name=settings.s3_bucket,
             max_items=max_items,
         )

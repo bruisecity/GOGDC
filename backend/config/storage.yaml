@@ -1,0 +1,46 @@
+# 存储架构配置（W10）：存储路线 + 热/温/冷三档物理落点。
+# 换物理落点只改本文件，不改代码；改完 `docker compose restart api worker` 生效，
+# 生效结果用 `python -m app.tools.storage_check` 打印（--ensure/--probe 可落盘自检）。
+#
+# 优先级：环境变量（凭据注入 / 临时覆盖） > 本文件 > 代码内置兜底。
+#   配置文件路径：STORAGE_CONFIG
+#   路线：        STORAGE_ROUTE
+#   本地根目录：  STORAGE_ROOT        （覆盖 local.root）
+#   单档目录：    STORAGE_DIR / STORAGE_WARM_DIR / STORAGE_COLD_DIR（覆盖 dirs 对应项）
+#   对象存储：    S3_ENDPOINT / S3_REGION / S3_BUCKET / S3_WARM_BUCKET / S3_COLD_BUCKET
+#
+# 为什么默认本地磁盘：上游 minio/minio 已停止分发社区镜像（W9 第二次首跑实测
+# `docker pull minio/minio:latest` 直接 manifest unknown，同批其余镜像全部成功），
+# dev/联调栈不再依赖任何 MinIO 镜像。生产对象存储走 object 路线（Ceph RGW 等
+# S3 兼容集群），两条路线共用同一套 storage_key（相对键），互不感知物理实现。
+
+version: 1
+
+# 路线：local（本地磁盘 / 已挂载的 CephFS·NFS 目录，默认）| object（S3 兼容）
+# local 与历史叫法 file 等价，代码内部统一归一为 file。
+route: local
+
+# 三档逻辑桶名：控制台桶清单、生命周期策略、object 路线的物理桶都用这套名字。
+# local 路线下它只是库内标签（决定对象归属哪一档、迁移策略读哪个桶），不参与寻址。
+buckets:
+  热: geodata-hot
+  温: geodata-warm
+  冷: geodata-cold
+
+# local 路线：三档目录映射。
+# dirs 的值可以是相对名（拼到 root 后面），也可以是绝对路径（不再拼 root）——
+# 想把某一档单独放到另一块盘时（热档 SSD、冷档 HDD/NAS），直接写绝对路径即可。
+local:
+  root: ./var/storage
+  dirs:
+    热: hot
+    温: warm
+    冷: cold
+
+# object 路线：S3 兼容集群（生产 = Ceph RGW）。
+# 凭据只写环境变量名，值由部署环境注入——不进配置、不进代码、不入库。
+object:
+  endpoint: http://localhost:9000
+  region: us-east-1
+  access_key_env: S3_ACCESS_KEY
+  secret_key_env: S3_SECRET_KEY

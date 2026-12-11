@@ -113,7 +113,7 @@ python3 scripts/loadtest_api.py --base-url http://localhost:8000 \
   生命周期引擎端到端）；`scripts/s3_bootstrap.py` 建三档桶实测幂等（新建→
   已存在跳过）；离线套件 160 例 + 联调套件（无对端自动跳过）。
 
-## 部署环境联调（W5 补充：MinIO 实测 + Ceph RGW runbook）
+## 部署环境联调（W5 记录：MinIO 实测；W10 起 dev 改本地磁盘，Ceph RGW runbook 保留）
 
 `S3CompatBlobStore` 已完成**真实 S3 兼容集群联调**：本地起 MinIO
 （RELEASE.2025-07-23T15-54-02Z，linux-amd64 单机实例），跑通
@@ -137,34 +137,50 @@ S3_IT_ACCESS_KEY=geoadmin S3_IT_SECRET_KEY=geodata-secret-123 \
 PYTHONPATH=.ci_deps python3 -m pytest tests/test_s3_integration.py -v
 ```
 
-### MinIO（dev / compose 联调环境）
+### dev / 联调环境（W10 起：本地磁盘三档目录）
 
-- `docker-compose.yml` 已内置 `minio` 服务（`${MINIO_IMAGE:-pgsty/silo}`，9000 API /
-  9001 控制台，`MINIO_ROOT_USER=geoadmin`），api / worker 的
-  `S3_ENDPOINT` 已指向 `http://minio:9000`（`STORAGE_ROUTE=object`）。
-  镜像说明：上游 `minio/minio` 已停止分发社区镜像，默认改指社区维护的 MinIO 分支
-  SILO；服务名、卷名、端口与健康路由不变，可用 `MINIO_IMAGE` 覆盖（见 W9 手册第 7 节）。
-- 起环境后先建三档桶（幂等）：
+- **栈内已无对象存储容器**。W9 第二次真机首跑的实测证据：`docker pull
+  minio/minio:latest` 返回 `manifest unknown`（上游已停止分发社区镜像），
+  同批其余五张镜像全部拉取成功 → MinIO 技术栈判定为**不可沿用**，
+  `docker-compose.yml` 移除该服务，api / worker 改为
+  `STORAGE_ROUTE=file` + `STORAGE_ROOT=/data`，三档落到三个命名卷
+  `storage_hot` / `storage_warm` / `storage_cold`（容器内 `/data/hot|warm|cold`）。
+- **物理落点由配置文件声明**：`backend/config/storage.yaml`（`version: 1`）
+  写 route、三档逻辑桶名、`local.root` 与 `local.dirs`；compose 把该文件
+  只读挂到 `/srv/config/storage.yaml`（`STORAGE_CONFIG` 指向它）。
+  `dirs` 的值既可以是相对名（拼在 `root` 后），也可以是绝对路径（不再拼
+  root）——把热档放 SSD、冷档放 NAS 时，直接给该档写绝对路径即可，不改代码。
+- 起环境后建三档目录并做写-读-删自检（幂等，可反复跑）：
 
 ```bash
-docker compose up -d db redis minio
-S3_ENDPOINT=http://localhost:9000 S3_ACCESS_KEY=geoadmin \
-  S3_SECRET_KEY=geodata-secret-123 python3 scripts/s3_bootstrap.py
+docker compose up -d db redis
+docker compose run --rm --no-deps api python -m app.tools.storage_check --ensure --probe
+# 只打印当前生效映射与来源标签，不建目录、不写盘：
+docker compose exec -T api python -m app.tools.storage_check
 ```
+
+- 历史证据（W5 联调轮，**当时**的 MinIO 单机实例，保留作 `S3CompatBlobStore`
+  协议实现的真机依据）已在上文「部署环境联调」记录；那套编排现已不再存在于
+  compose，配置项 `MINIO_IMAGE` / `MINIO_ROOT_USER` 一并作废。
 
 ### Ceph RGW（生产接入 runbook）
 
 1. **RGW 侧用户**（Ceph 管理节点）：
    `radosgw-admin user create --uid=geodata --display-name="GOGDC"`
    → 记下 `access_key` / `secret_key`；
-2. **环境变量**（api / worker / 部署编排注入）：
-   `STORAGE_ROUTE=object`、`S3_ENDPOINT=http://<rgw-host>:8080`（path-style）、
-   `S3_ACCESS_KEY` / `S3_SECRET_KEY`（上一步凭据）、`S3_REGION`（RGW
-   通常任意非空即可，默认 us-east-1）；三桶名默认
-   `geodata-hot` / `geodata-warm` / `geodata-cold`，可用 `S3_BUCKET*`
-   覆盖；
-3. **建桶**：`python3 scripts/s3_bootstrap.py`（同一套 SigV4 签名，
-   幂等；RGW path-style 与 MinIO 同口径）；
+2. **配置与环境变量**：`backend/config/storage.yaml` 里 `route: object`，
+   `object.endpoint` 指向 `http://<rgw-host>:8080`（path-style），
+   `object.access_key_env` / `secret_key_env` 声明凭据的**环境变量名**
+   （默认 `S3_ACCESS_KEY` / `S3_SECRET_KEY`），`object.region` 由 RGW 侧要求
+   决定（通常任意非空即可，默认 us-east-1）；
+   三桶名写在 `buckets:`（默认 `geodata-hot` / `geodata-warm` /
+   `geodata-cold`，可用 `S3_BUCKET*` 覆盖）。**凭据值只经环境变量注入**，
+   不写配置文件、不进代码、不入库（与 `backend/config/sources.yaml` 同口径）。
+3. **建桶**：`bash deploy/deploy.sh bootstrap`（容器内执行
+   `python -m app.tools.storage_check --ensure --probe`，同一套 SigV4 签名，
+   幂等；RGW path-style 与 S3 同口径）。配置文件改完 `docker compose restart
+   api worker` 生效，`python -m app.tools.storage_check` 可打印生效映射与
+   来源标签（配置 / 环境变量 / 默认值）用于核对；
 4. **联调验收**：设置 `S3_IT_ENDPOINT=<rgw>` + 凭据，跑
    `tests/test_s3_integration.py` 6 例（桶管理 / 协议往返 / 中文键 /
    三桶迁移 / 生命周期端到端），全绿即接入完成；
@@ -172,14 +188,18 @@ S3_ENDPOINT=http://localhost:9000 S3_ACCESS_KEY=geoadmin \
    `storage.lifecycle_pass`；审计控制台按
    `operation=存储迁移 / 容量水位` 检索迁移与告警记录。
 
-原「已知边界」中「真机 Ceph RGW / MinIO 联调待部署环境」一项已由本节
-联调闭环（MinIO 真机全绿；Ceph RGW 按上述 runbook 接入，协议同 S3）。
+本节 W5 的 MinIO 真机证据只证明 `S3CompatBlobStore` 的协议实现可对真实 S3
+兼容集群工作；**不等于 MinIO 技术栈可沿用** —— W9 第二次真机首跑实测
+`minio/minio:latest` 已 `manifest unknown`（上游停止分发社区镜像），故 dev /
+联调栈在 W10 改为本地磁盘三档目录（见下节「已知边界与风险」与
+`backend/config/storage.yaml`）。Ceph RGW 仍按上述 runbook 接入，协议同 S3。
 
 ## 已知边界与风险
 
-- ~~object 路线真机联调待部署环境~~ → 已完成 MinIO 真机联调（见下节
-  「部署环境联调」）；Ceph RGW 按 runbook 接入（S3 同协议，先在 RGW
-  创建 IAM 用户并注入凭据）。
+- ~~object 路线真机联调待部署环境~~ → 已完成 MinIO 真机联调（W5 记录，见上节
+  「部署环境联调」）；**但 W9 实测 `minio/minio` 镜像已不可拉取，MinIO 技术栈
+  判定为不可沿用**：dev / 联调栈改本地磁盘三档目录 + `backend/config/storage.yaml`
+  映射，生产仍走 object 路线接 Ceph RGW（S3 同协议，先在 RGW 创建用户并注入凭据）。
 - ~~水位告警仅审计日志送达~~ → 已补齐 **webhook 送达与重试**
   （`ALERT_WEBHOOK_URLS` 多路 + 指数退避重试 + 送达结果回写审计
   `detail.webhook`，失败不影响审计兜底）；接入 IM（飞书/钉钉）只需

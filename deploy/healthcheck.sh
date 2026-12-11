@@ -2,12 +2,12 @@
 # GOGDC 部署环境每日健康巡检 + 故障告警（deploy/README.md 第 5 节）。
 #
 # 巡检口径（与部署形态一一对应）：
-#   1. db     —— pg_isready（经 compose exec）
-#   2. redis  —— redis-cli ping 应答 PONG
-#   3. minio  —— 存活探针（仅 dev/联调栈；生产换 Ceph RGW 时设 HEALTHCHECK_SKIP_MINIO=1）
-#   4. api    —— /healthz HTTP 探活
-#   5. portal —— 门户首页 HTTP 探活
-#   6. 容器态 —— docker compose ps：db/redis/minio/api/worker/beat/portal 全部在运行
+#   1. db      —— pg_isready（经 compose exec）
+#   2. redis   —— redis-cli ping 应答 PONG
+#   3. storage —— 三档落点写读删自检（app.tools.storage_check --probe；本地目录 / S3 桶通用）
+#   4. api     —— /healthz HTTP 探活
+#   5. portal  —— 门户首页 HTTP 探活
+#   6. 容器态  —— docker compose ps：db/redis/api/worker/beat/portal 全部在运行
 #               （运行≠健康，应用层健康由 4/5 的探活与 beat 内置巡检覆盖）
 #
 # 告警口径（与 W5 存储水位告警同一套环境变量与语义）：
@@ -26,7 +26,6 @@ cd "$ROOT"
 COMPOSE="${HEALTHCHECK_COMPOSE:-docker compose}"
 API_URL="${HEALTHCHECK_API_URL:-http://localhost:8000/healthz}"
 PORTAL_URL="${HEALTHCHECK_PORTAL_URL:-http://localhost:4173/}"
-MINIO_URL="${HEALTHCHECK_MINIO_URL:-http://localhost:9000/minio/health/live}"
 
 command -v curl >/dev/null 2>&1 || { echo "::error::缺少 curl"; exit 1; }
 
@@ -97,15 +96,14 @@ echo "== GOGDC 部署环境健康巡检 $(date '+%F %T') =="
 
 check "db pg_isready"        $COMPOSE exec -T db pg_isready -U postgres -d geodata
 check "redis ping"           bash -c "$COMPOSE exec -T redis redis-cli ping | grep -q PONG"
-if [ "${HEALTHCHECK_SKIP_MINIO:-0}" != "1" ]; then
-  check "minio 存活探针"     curl -fsS -o /dev/null "$MINIO_URL"
-fi
+# W10：存储改本地磁盘路线后，探针从「S3 端点可达」换成「三档落点真的可写」——
+# 目录被删、盘满、只读挂载都会在这里暴露，而不会被 API 的 200 掩盖
+check "storage 三档可写"   $COMPOSE exec -T api python -m app.tools.storage_check --probe
 check "api /healthz"         curl -fsS "$API_URL"
 check "portal 首页"         curl -fsS -o /dev/null "$PORTAL_URL"
 
 # 容器运行态：预期服务应全部出现在 `compose ps --status running` 清单里
-EXPECTED_SERVICES=(db redis minio api worker beat portal)
-[ "${HEALTHCHECK_SKIP_MINIO:-0}" = "1" ] && EXPECTED_SERVICES=(db redis api worker beat portal)
+EXPECTED_SERVICES=(db redis api worker beat portal)
 running=$( $COMPOSE ps --status running --format '{{.Service}}' 2>&1 )
 for s in "${EXPECTED_SERVICES[@]}"; do
   CHECKED+=("容器运行态:$s")

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
@@ -45,8 +47,39 @@ def probe_redis(url: str) -> tuple[bool, str]:
         return False, f"ping-failed: {type(exc).__name__}"
 
 
-def probe_storage(route: str, endpoint: str) -> tuple[bool, str]:
-    """存储路线探测：对象路线探测 S3 端点可达性（任意 HTTP 应答即视为端点在线）。"""
+def probe_storage(
+    route: str,
+    endpoint: str,
+    tier_dirs: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """存储路线探测（W10 起按路线分流，不再无条件探 S3 端点）。
+
+    file 路线：逐档检查目录存在且可写——**不建目录、不落盘**（就绪检查不该改变状态），
+    缺目录说明还没跑 `python -m app.tools.storage_check --ensure`，该报出来而不是悄悄创建；
+    object 路线：探测 S3 端点可达性（任意 HTTP 应答即视为端点在线）。
+    """
+    if route in ("file", "local"):
+        dirs = tier_dirs if tier_dirs is not None else settings.storage_tier_dirs
+        if not dirs:
+            return False, "route=file tiers=未配置"
+        problems: list[str] = []
+        states: list[str] = []
+        for tier in ("热", "温", "冷"):
+            directory = dirs.get(tier)
+            if not directory:
+                problems.append(f"{tier}=未配置")
+                continue
+            path = Path(directory)
+            if not path.is_dir():
+                problems.append(f"{tier}=缺目录({directory})")
+            elif not os.access(path, os.W_OK):
+                problems.append(f"{tier}=不可写({directory})")
+            else:
+                states.append(f"{tier}=ok")
+        if problems:
+            return False, "route=file " + " ".join(problems)
+        return True, "route=file " + " ".join(states)
+
     import httpx
 
     try:
@@ -64,7 +97,9 @@ def run_all_probes(engine: Engine) -> dict[str, Any]:
     checks["database"] = {"status": "ok" if db_ok else "fail", "detail": db_detail}
     rd_ok, rd_detail = probe_redis(settings.redis_url)
     checks["redis"] = {"status": "ok" if rd_ok else "fail", "detail": rd_detail}
-    st_ok, st_detail = probe_storage(settings.storage_route, settings.s3_endpoint)
+    st_ok, st_detail = probe_storage(
+        settings.storage_route, settings.s3_endpoint, settings.storage_tier_dirs
+    )
     checks["storage"] = {"status": "ok" if st_ok else "fail", "detail": st_detail}
     all_ok = db_ok and rd_ok and st_ok
     return {"status": "ok" if all_ok else "degraded", "checks": checks}

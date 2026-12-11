@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # GOGDC 一键部署编排（dev / 联调口径）——deploy/README.md 标准流程的脚本封装。
-# 生产差异（Ceph RGW、凭据注入、镜像 tag 锁定、备份演练排期）见 deploy/README.md。
+# 生产差异（对象存储、凭据注入、镜像 tag 锁定、备份演练排期）见 deploy/README.md。
+#
+# 存储（W10）：默认本地磁盘路线，热/温/冷三档落点写在 backend/config/storage.yaml
+# （不是三个环境变量）。bootstrap 用 app.tools.storage_check 建目录并写读删自检；
+# 生产走 Ceph RGW 时把配置文件 route 改成 object 或注入 STORAGE_ROUTE=object + S3_*。
 #
 # 用法（在任意目录执行均可，脚本自行定位仓库根）：
 #   bash deploy/deploy.sh             # 全流程：infra -> migrate -> bootstrap -> app -> verify
-#   bash deploy/deploy.sh infra       # 仅起基础设施（db / redis / minio）并等健康
+#   bash deploy/deploy.sh infra       # 仅起基础设施（db / redis）并等健康
 #   bash deploy/deploy.sh migrate     # 仅 Alembic 迁移（schema 初始化 / 升级，幂等）
-#   bash deploy/deploy.sh bootstrap   # 仅对象存储建桶引导（幂等；生产 S3_* 注入真实凭据）
+#   bash deploy/deploy.sh bootstrap   # 仅存储落点引导（建三档目录/桶 + 写读删自检，幂等）
 #   bash deploy/deploy.sh app         # 仅起应用服务（api / worker / beat / portal）
 #   bash deploy/deploy.sh verify      # 仅健康验证
 set -euo pipefail
@@ -28,12 +32,11 @@ wait_for() { # 名称 探活命令...
 }
 
 step_infra() {
-  echo "== [1/4] 基础设施：db(pgSTAC) / redis / minio =="
-  docker compose up -d db redis minio
+  echo "== [1/4] 基础设施：db(pgSTAC) / redis =="
+  # W10：对象存储不再由 compose 提供（本地磁盘路线），基础设施只剩 db + redis
+  docker compose up -d db redis
   wait_for "db(pg_isready)"      docker compose exec -T db pg_isready -U postgres -d geodata
   wait_for "redis(ping)"         docker compose exec -T redis redis-cli ping
-  # MinIO 存活探针（compose 内 healthcheck 用 mc ready local，此处用其 HTTP 存活端点）
-  wait_for "minio(健康探针)"     curl -fsS http://localhost:9000/minio/health/live
 }
 
 step_migrate() {
@@ -44,17 +47,22 @@ step_migrate() {
 }
 
 step_bootstrap() {
-  echo "== [3/4] 对象存储建桶引导（热/温/冷三桶，幂等） =="
-  # 建桶脚本在 api 镜像内执行（镜像自带依赖），无需宿主机 Python 环境；
-  # 未注入 S3_* 时继承 compose 里 api 服务环境（dev=MinIO geoadmin）。
-  # 生产：export S3_ENDPOINT/S3_ACCESS_KEY/S3_SECRET_KEY 指向 Ceph RGW 后执行。
+  echo "== [3/4] 存储落点引导（三档目录/桶 + 写读删自检，幂等） =="
+  # 在 api 镜像内执行（自带应用代码与依赖），无需宿主机 Python 环境。
+  # 落点由 backend/config/storage.yaml 决定，可用 STORAGE_ROUTE / STORAGE_ROOT /
+  # STORAGE_DIR 等环境变量临时覆盖；生产 Ceph RGW 口径注入 S3_* 后同一条命令建桶。
   local passenv=()
-  [ -n "${S3_ENDPOINT:-}" ]  && passenv+=(-e "S3_ENDPOINT=$S3_ENDPOINT")
+  [ -n "${STORAGE_ROUTE:-}" ] && passenv+=(-e "STORAGE_ROUTE=$STORAGE_ROUTE")
+  [ -n "${STORAGE_ROOT:-}" ] && passenv+=(-e "STORAGE_ROOT=$STORAGE_ROOT")
+  [ -n "${STORAGE_CONFIG:-}" ] && passenv+=(-e "STORAGE_CONFIG=$STORAGE_CONFIG")
+  [ -n "${STORAGE_DIR:-}" ] && passenv+=(-e "STORAGE_DIR=$STORAGE_DIR")
+  [ -n "${STORAGE_WARM_DIR:-}" ] && passenv+=(-e "STORAGE_WARM_DIR=$STORAGE_WARM_DIR")
+  [ -n "${STORAGE_COLD_DIR:-}" ] && passenv+=(-e "STORAGE_COLD_DIR=$STORAGE_COLD_DIR")
+  [ -n "${S3_ENDPOINT:-}" ] && passenv+=(-e "S3_ENDPOINT=$S3_ENDPOINT")
   [ -n "${S3_ACCESS_KEY:-}" ] && passenv+=(-e "S3_ACCESS_KEY=$S3_ACCESS_KEY")
   [ -n "${S3_SECRET_KEY:-}" ] && passenv+=(-e "S3_SECRET_KEY=$S3_SECRET_KEY")
   docker compose run --rm --no-deps ${passenv[@]+"${passenv[@]}"} \
-    -v "$ROOT/scripts/s3_bootstrap.py:/tmp/s3_bootstrap.py:ro" \
-    api bash -c "cd /srv && PYTHONPATH=/srv python /tmp/s3_bootstrap.py"
+    api python -m app.tools.storage_check --ensure --probe
 }
 
 step_app() {

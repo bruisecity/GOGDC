@@ -5,13 +5,18 @@
 # 产出 var/w9-first-run-<ts>.log，并在末尾给出 PASS / FAIL 摘要与差异回填提示。
 #
 # 用法：
-#   bash deploy/w9-first-run.sh                # 完整首跑（build / 起栈 / 迁移 / 建桶 / 验收）
+#   bash deploy/w9-first-run.sh                # 完整首跑（build / 起栈 / 迁移 / 建落点 / 验收）
 #   bash deploy/w9-first-run.sh --preflight     # 只跑前置检查，不 build、不改动栈状态
+#
+# 存储口径（W10）：栈内不跑对象存储容器，热/温/冷三档落点由 backend/config/storage.yaml
+# 的映射决定（compose 以 STORAGE_ROUTE=file + 三个卷挂载）。S4 用 app.tools.storage_check
+# 建目录并做写读删自检；走 Ceph RGW 时把该配置 route 改成 object 或注入 STORAGE_ROUTE=object。
 #
 # 可选环境变量：
 #   PROD=1                  按生产口径检查变量覆盖（默认只告警、不阻断）
-#   MINIO=0                 强制不起 minio（默认：object 路线且 S3_ENDPOINT 非本机时自动不起）
-#   MINIO_IMAGE=<镜像>      对象存储镜像（默认 pgsty/silo:latest；上游 minio/minio 已停止分发）
+#   STORAGE_ROUTE=file|object  临时覆盖配置文件的 route（透传给 S4）
+#   STORAGE_ROOT=<路径>     临时覆盖三档目录根（透传给 S4）
+#   STORAGE_CONFIG=<路径>   临时指定映射文件（透传给 S4）
 #   PULL_TIMEOUT=300        单次镜像拉取超时秒数
 #   ALLOW_UNPINNED_PGSTAC=1 允许 pgstac 用 latest（仅 dev；生产禁止）
 #   APP_BASE=http://localhost:8000   API 基址（反代场景改成对外地址）
@@ -33,9 +38,11 @@ LOG="var/w9-first-run-${TS}.log"
 
 API_BASE="${APP_BASE:-http://localhost:8000}"
 PORTAL_BASE="${PORTAL_BASE:-http://localhost:4173}"
-# 与 docker-compose.yml 的 `${MINIO_IMAGE:-pgsty/silo:latest}` 保持同一个默认值；export 让 compose 插值一致
-MINIO_IMAGE="${MINIO_IMAGE:-pgsty/silo:latest}"
-export MINIO_IMAGE
+# 存储映射透传：容器内 api 已按 compose 的 STORAGE_ROUTE=file / STORAGE_ROOT=/data 起，
+# 这里只把宿主机显式给出的覆盖项带到 S4（不设则完全按 storage.yaml 生效值）
+for v in STORAGE_ROUTE STORAGE_ROOT STORAGE_CONFIG; do
+  [ -n "${!v:-}" ] && export "${v?}"
+done
 
 # 判定结果登记：每项一行 "状态|步骤|说明"
 ROWS=()
@@ -83,10 +90,19 @@ preflight_static() {
   if have curl; then ok "curl 可用"; else bad "缺少 curl（healthcheck.sh 与全部验收依赖它）"; fi
 
   local f
-  for f in backend/Dockerfile frontend/Dockerfile frontend/nginx.conf scripts/s3_bootstrap.py \
+  for f in backend/Dockerfile frontend/Dockerfile frontend/nginx.conf backend/config/storage.yaml \
            backend/config/sources.yaml backend/requirements.txt deploy/deploy.sh deploy/healthcheck.sh; do
     if [ -f "$f" ]; then ok "文件存在：$f"; else bad "缺少 $f（镜像构建或引导会失败）"; fi
   done
+
+  # 存储映射是发布门禁的一部分：缺三档目录/桶声明，S4 与 /readyz 都会挂
+  if [ -f backend/config/storage.yaml ]; then
+    if grep -q 'dirs:' backend/config/storage.yaml && grep -c '热\|温\|冷' backend/config/storage.yaml >/dev/null; then
+      ok "storage.yaml 含三档映射声明"
+    else
+      warn "storage.yaml 未见 local.dirs 三档声明（object 路线可忽略）"
+    fi
+  fi
 
   local ctx
   for ctx in $(grep -E '^ +build: ' docker-compose.yml | sed -E 's/^ +build: //' | sort -u); do
@@ -151,7 +167,7 @@ preflight_docker() {
 
   local resolved dev_hits k
   resolved="$(compose config 2>/dev/null)"
-  dev_hits=$(printf '%s\n' "$resolved" | grep -cE 'geodata:geodata@db:5432|minioadmin' || true)
+  dev_hits=$(printf '%s\n' "$resolved" | grep -cE 'postgres:geodata@db:5432|geodata:geodata@db:5432' || true)
   if [ "${dev_hits:-0}" -gt 0 ]; then
     if [ "${PROD:-0}" = "1" ]; then
       bad "生产口径下仍解析出 dev 凭据（$dev_hits 处）：变量未真正覆盖"
@@ -202,20 +218,12 @@ do_images() {
     return 0
   fi
   for img in $imgs; do
-    # 本次不启用的服务不必预取：生产口径走外部对象存储时 minio 镜像拉不到也不影响发布
-    if [ "$img" = "$MINIO_IMAGE" ] && ! use_minio; then
-      skip "minio 未启用（外部对象存储口径）：跳过镜像 $img"
-      continue
-    fi
     if docker image inspect "$img" >/dev/null 2>&1; then ok "本地已有：$img"; continue; fi
     if pull_image "$img"; then ok "已拉取：$img"; else bad "拉取失败：$img"; failed=$((failed+1)); fi
   done
   if [ "$failed" -gt 0 ]; then
-    local hint="1) 配 registry 加速：/etc/docker/daemon.json 加 registry-mirrors 后重启 docker；2) 或在可出网主机 docker pull/save 后 load；3) 见手册第 7 节「构建阶段拉取超时」"
-    if printf '%s\n' "$imgs" | grep -qx "$MINIO_IMAGE"; then
-      hint="$hint；4) 对象存储镜像：上游 minio/minio 已停止分发，用 MINIO_IMAGE=<镜像:tag> 换成可用替代（默认已是 pgsty/silo；也可指到企业镜像库 / Ceph RGW 场景改 MINIO=0）"
-    fi
-    die "$failed 个镜像拉取失败（build 会直接失败，别往下跑）" "$hint"
+    die "$failed 个镜像拉取失败（build 会直接失败，别往下跑）" \
+      "1) 配 registry 加速：/etc/docker/daemon.json 加 registry-mirrors 后重启 docker；2) 或在可出网主机 docker pull/save 后 load；3) 见手册第 7 节「构建阶段拉取超时」"
   fi
 }
 
@@ -232,21 +240,6 @@ do_build() {
 }
 
 # ---------------------------------------------------------------- Step 2 infra
-use_minio() {
-  if [ -n "${MINIO:-}" ]; then [ "$MINIO" = "1" ]; return; fi
-  local ep route
-  route=$(compose config 2>/dev/null | grep -m1 'STORAGE_ROUTE:' | sed -E 's/^ +STORAGE_ROUTE: //')
-  ep=$(compose config 2>/dev/null | grep -m1 'S3_ENDPOINT:' | sed -E 's/^ +S3_ENDPOINT: //')
-  # 端点指向 compose 内的 minio 服务（或本机端口）→ 必须起 minio；
-  # 指向别的地址（生产 override 成 Ceph RGW）→ 不起。注意 `http://minio:9000` 是 dev 默认值，
-  # 不能因为「不是 localhost」就判成外部存储（否则 dev 栈会漏起 minio、S4 建桶必然失败）。
-  if [ "${route:-object}" = "object" ] && [ -n "$ep" ] && \
-     ! printf '%s' "$ep" | grep -qE '://(minio|localhost|127\.0\.0\.1)([:/]|$)'; then
-    return 1
-  fi
-  return 0
-}
-
 wait_for() { # 名称 探活命令...（runbook 口径：60 次 × 2s = 120s）
   local name="$1"; shift
   local i
@@ -262,23 +255,14 @@ wait_for() { # 名称 探活命令...（runbook 口径：60 次 × 2s = 120s）
 
 do_infra() {
   CURRENT_STEP="S2-基础设施"
-  if use_minio; then
-    step "S2 基础设施：db(pgSTAC) / redis / minio"
-    compose up -d db redis minio
-  else
-    step "S2 基础设施：db(pgSTAC) / redis（minio 不启用）"
-    compose up -d db redis
-  fi
+  step "S2 基础设施：db(pgSTAC) / redis（存储走容器内目录，无独立存储服务）"
+  compose up -d db redis
   wait_for "db(pg_isready)" compose exec -T db pg_isready -U postgres -d geodata || \
     die "db 未就绪" "compose logs db；空卷 initdb 需 user: root 且 POSTGRES_USER=postgres"
   wait_for "redis(ping)" bash -c 'docker compose exec -T redis redis-cli ping | grep -q PONG' || \
     die "redis 未就绪" "compose logs redis；查内存与持久化配置"
-  if use_minio; then
-    wait_for "minio(存活探针)" curl -fsS -o /dev/null http://localhost:9000/minio/health/live || \
-      die "minio 未就绪" "compose logs minio；生产应改 Ceph RGW 而非 minio"
-  else
-    skip "minio 未启用（生产口径，使用外部对象存储）"
-  fi
+  # 存储不做独立服务探活：三档落点由 S4 的 storage_check 建目录 + 写读删自检确认
+  skip "存储无独立服务（热/温/冷三档目录在 S4 校验）"
 }
 
 # ---------------------------------------------------------------- Step 3 migrate
@@ -301,12 +285,12 @@ do_migrate() {
 
 # ---------------------------------------------------------------- Step 4 bootstrap
 do_bootstrap() {
-  CURRENT_STEP="S4-建桶"
-  step "S4 对象存储建桶（热/温/冷，幂等）"
+  CURRENT_STEP="S4-建落点"
+  step "S4 存储落点引导（热/温/冷三档：建目录或建桶 + 写读删自检，幂等）"
   if ! bash deploy/deploy.sh bootstrap; then
-    die "bootstrap 失败" "核对 S3_ENDPOINT 与凭据；生产必须注入真实 RGW 凭据"
+    die "bootstrap 失败" "file 路线查 storage.yaml 的 local.root/dirs 与容器卷挂载；object 路线查 S3_ENDPOINT 与凭据注入"
   fi
-  ok "三桶创建/已存在确认"
+  ok "三档落点已就绪（映射来自 backend/config/storage.yaml，自检写读删均通过）"
 }
 
 # ---------------------------------------------------------------- Step 5 app
@@ -337,7 +321,7 @@ do_readyz() {
   body=${body%__CODE__*}
   compact=$(printf '%s' "$body" | tr -d ' \n')
   printf '  响应：%s（HTTP %s）\n' "$body" "$code"
-  [ "$code" = "200" ] || die "/readyz 返回 $code（应为 200）" "读 checks 明细：database→连接串/账号；redis→broker；storage→RGW endpoint 与网络"
+  [ "$code" = "200" ] || die "/readyz 返回 $code（应为 200）" "读 checks 明细：database→连接串/账号；redis→broker；storage→目录挂载/可写或 RGW 端点"
   ok "/readyz HTTP 200"
   case "$compact" in
     *'"status":"ok","checks"'*) ok "整体 status=ok" ;;
@@ -352,8 +336,8 @@ do_readyz() {
     *) die "redis 探测未回 ping=pong" "compose logs redis；核对 REDIS_URL" ;;
   esac
   case "$compact" in
-    *'"storage":{"status":"ok"'*) ok "storage 端点在线" ;;
-    *) die "storage 端点不可达" "核对 S3_ENDPOINT/RGW 连通性（403 也算在线，需 <500）" ;;
+    *'"storage":{"status":"ok"'*) ok "storage 落点在线（route 与三档映射见 /readyz detail）" ;;
+    *) die "storage 落点不可用" "file 路线查三个卷挂载与 storage.yaml 的 local.dirs；object 路线查 S3_ENDPOINT 连通性（403 也算在线，需 <500）" ;;
   esac
 }
 
@@ -383,10 +367,8 @@ do_stac() {
 do_healthcheck() {
   CURRENT_STEP="S9-巡检"
   step "S9 部署巡检（healthcheck.sh）"
-  local skip_minio=0
-  use_minio || skip_minio=1
-  if HEALTHCHECK_SKIP_MINIO=$skip_minio bash deploy/healthcheck.sh; then
-    ok "巡检 exit 0（HEALTHCHECK_SKIP_MINIO=$skip_minio）"
+  if bash deploy/healthcheck.sh; then
+    ok "巡检 exit 0（含存储三档写读删自检）"
   else
     die "巡检未通过" "按巡检 [FAIL] 项对位 runbook 第 7 节"
   fi

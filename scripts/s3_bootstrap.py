@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
-"""S3 兼容集群建桶引导（W5 部署联调：MinIO / Ceph RGW 通用）。
+"""S3 兼容集群建桶引导（W5 遗留工具；W10 起以 `app.tools.storage_check` 为准）。
 
-部署新环境（或联调环境）起好对象存储后、应用接入前，先创建三档桶：
+**状态（W10, 2026-12-11）：已被取代。** 建落点的唯一入口现在是
+`python -m app.tools.storage_check --ensure`（读 `backend/config/storage.yaml`，
+file / object 两条路线共用，`deploy/deploy.sh bootstrap` 与巡检都调它）。
+本脚本保留原因：纯 S3 路线的手工兜底（不想走 compose 时可直接在宿主机跑），
+以及 W5 联调记录里对它的引用。dev / 联调栈已移除 MinIO 容器（本地磁盘三档目录），
+下面的 MinIO 用法仅作历史示例，**不要据此再起 minio 服务**。
+
+以下为原说明：部署新环境（或联调环境）起好对象存储后、应用接入前，先创建三档桶：
 热 S3_BUCKET / 温 S3_WARM_BUCKET / 冷 S3_COLD_BUCKET（均可用环境变量覆盖）。
 幂等：桶已存在视为成功。
 

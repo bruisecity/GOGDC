@@ -7,17 +7,18 @@
 
 ## 1. 部署形态
 
-单机 / 联调口径为根目录 `docker-compose.yml` 的 7 个服务：
+单机 / 联调口径为根目录 `docker-compose.yml` 的 6 个服务：
 
 | 服务 | 镜像 / 构建 | 对外端口 | 职责 |
 | --- | --- | --- | --- |
 | db | `ghcr.io/stac-utils/pgstac` | 5432 | 业务库 + pgSTAC 编目（同库） |
 | redis | `redis:7-alpine` | 6379 | Celery broker |
-| minio | `${MINIO_IMAGE:-pgsty/silo}` | 9000 / 9001 | **仅 dev/联调**：三档桶宿主；生产换 Ceph RGW。上游 `minio/minio` 已停止分发，故默认用社区维护的 MinIO 分支 SILO，见 W9 手册第 7 节 |
 | api | `backend/` 构建 | 8000 | FastAPI 应用（`/healthz` 探活） |
 | worker | 同 api 镜像 | — | Celery worker：采集 → 检测 → 编目 → 存储链路 |
 | beat | 同 api 镜像 | — | Celery beat：每 5 分钟一轮多源派发 + 每日生命周期迁移 + 每小时水位巡检 |
 | portal | `frontend/` 构建 | 4173 | 门户 + 中台前端（nginx 托管，`/api` `/stac` 反代到 api） |
+
+**存储没有独立服务**：热/温/冷三档是三个卷（`storage_hot` / `storage_warm` / `storage_cold`），分别挂到 api 与 worker 的 `/data/{hot,warm,cold}`；档位到目录的映射写在 `backend/config/storage.yaml`（挂载进容器，路径 `/srv/config/storage.yaml`）。为什么不用 MinIO 容器见 `docs/W9-DEPLOY-RUNBOOK.md` 注意事项 18。
 
 api / worker / beat / portal 之间的依赖由 compose `depends_on` + healthcheck 门控；
 脚本在每一步探活后再进入下一步，等价于把启动顺序显式化。
@@ -25,7 +26,7 @@ api / worker / beat / portal 之间的依赖由 compose `depends_on` + healthche
 ## 2. 环境要求
 
 - Docker 与 compose v2（脚本会检查）。
-- 建桶引导（bootstrap）在 api 镜像内执行，**不要求宿主机 Python 环境**。
+- 存储落点引导（bootstrap）在 api 镜像内执行，**不要求宿主机 Python 环境**；同一命令按 `storage.yaml` 的 route 建目录或建桶。
 - Alembic 迁移同样在 api 镜像内执行（`alembic` 已在 `backend/requirements.txt`）。
 - 发布机需能访问 `docker.io` 与 `ghcr.io`（或配 registry 加速 / 预置镜像）；拉不动的表现是 `docker compose build` 报 `DeadlineExceeded`，首跑脚本 S1 会在 build 前逐镜像预取并给出结论。
 
@@ -40,14 +41,16 @@ bash deploy/deploy.sh       # 全流程一键编排
 
 脚本四步（也可单独执行同名子命令）：
 
-1. **infra**：`docker compose up -d db redis minio` 并逐个探活
-   （`pg_isready` / `redis-cli ping` / MinIO 存活探针）。
+1. **infra**：`docker compose up -d db redis` 并逐个探活（`pg_isready` / `redis-cli ping`）。
+   存储无独立服务可探，三档落点在 bootstrap 步骤建目录并写读删自检。
 2. **migrate**：`docker compose run --rm --no-deps api alembic upgrade head`——
    开发/CI/生产同一迁移路径，幂等可重复执行。
    schema 由 Alembic 落库，`migrations/env.py` 已把 `search_path` 锁定为 `public`
    （W7 修复的 pgstac 镜像 search_path 劫持问题；**勿用 psql 手工灌 DDL**）。
-3. **bootstrap**：建热/温/冷三桶（幂等）。脚本把 `scripts/s3_bootstrap.py`
-   挂进 api 容器执行；未注入 `S3_*` 时继承 compose 里 api 服务的 dev MinIO 凭据。
+3. **bootstrap**：建热/温/冷三档落点（幂等）+ 写读删自检。脚本把
+   `python -m app.tools.storage_check --ensure --probe` 放进 api 容器执行：
+   file 路线建目录，object 路线建桶；映射与来源标签由 `backend/config/storage.yaml`
+   决定，可用 `STORAGE_ROUTE` / `STORAGE_ROOT` / `STORAGE_DIR` 等临时覆盖。
 4. **app**：`docker compose up -d api worker beat portal`，随后 **verify**：
    `curl http://localhost:8000/healthz` 与门户 `http://localhost:4173` 探活。
 
@@ -62,10 +65,11 @@ bash deploy/deploy.sh       # 全流程一键编排
 
 ## 4. 生产部署要点
 
-- **对象存储**：生产不起 minio 服务，`STORAGE_ROUTE=object` 直接指向 Ceph RGW；
-  建桶时注入真实凭据：
-  `S3_ENDPOINT=http://<rgw>:8080 S3_ACCESS_KEY=... S3_SECRET_KEY=... bash deploy/deploy.sh bootstrap`。
-  联调步骤与 Ceph RGW 接入细节见 `docs/W5-STORAGE-LIFECYCLE.md` 的 runbook 部分。
+- **存储落点**：dev 默认 file 路线（三个卷）；生产二选一 ——
+  ① object 路线接 Ceph RGW：把 `storage.yaml` 的 `route` 改成 `object`，endpoint/桶名/凭据变量名按部署环境填，
+  建桶时注入真实凭据 `S3_ENDPOINT=http://<rgw>:8080 S3_ACCESS_KEY=... S3_SECRET_KEY=... bash deploy/deploy.sh bootstrap`；
+  ② file 路线挂共享存储：`local.root` 指到共享根，`local.dirs` 用绝对路径（每个档位独立挂载点）。
+  Ceph RGW 接入细节见 `docs/W5-STORAGE-LIFECYCLE.md` 的 runbook 部分。
 - **环境变量**：全部「待填真实信息」字段见 `deploy/env.prod.example`，凭据经部署环境
   注入，不落仓库。注意 compose 的 `environment` 是**字面值**（无 `${VAR}` 占位），
   `--env-file` 不会覆盖它们——生产需用 override 文件或把 `environment` 改成占位符形式，
@@ -83,13 +87,14 @@ bash deploy/deploy.sh       # 全流程一键编排
 
 `deploy/healthcheck.sh`：部署环境巡检 + 故障告警，可手动运行，也可经 crontab 每日调度。
 
-**巡检项**（默认 12 项，与部署形态一一对应）：
+**巡检项**（默认 11 项，与部署形态一一对应）：
 
-- db：`pg_isready`（经 compose exec）；redis：`ping` 应答 PONG；minio：存活探针
-  （生产栈无 minio 时设 `HEALTHCHECK_SKIP_MINIO=1` 跳过）
+- db：`pg_isready`（经 compose exec）；redis：`ping` 应答 PONG
+- storage：`python -m app.tools.storage_check --probe` —— 三档落点写读删自检
+  （file 路线查目录可写，object 路线查桶可用；目录被删/盘满/只读挂载都会在这里暴露）
 - api：`/healthz` HTTP 探活；portal：门户首页 HTTP 探活
-- 容器运行态：db/redis/minio/api/worker/beat/portal 全部在运行。
-  运行≠健康：应用层水位巡检由 beat 内置的每小时任务覆盖（W5），本脚本补的是基础设施层。
+- 容器运行态：db/redis/api/worker/beat/portal 全部在运行（共 6 项）。
+  运行≠健康：应用层水位巡检由 beat 内置的每小时任务覆盖（W5），本脚本补的是基础设施层与存储落点。
 
 **告警口径**（与 W5 存储水位告警同一套环境变量与语义）：
 
@@ -102,8 +107,7 @@ bash deploy/deploy.sh       # 全流程一键编排
 **使用**：
 
 ```bash
-bash deploy/healthcheck.sh                          # 手动巡检：exit 0=全通过 / 1=有故障
-HEALTHCHECK_SKIP_MINIO=1 bash deploy/healthcheck.sh # 生产（无 minio）口径
+bash deploy/healthcheck.sh                           # 手动巡检：exit 0=全通过 / 1=有故障
 HEALTHCHECK_NOTIFY_OK=1 bash deploy/healthcheck.sh   # 可选：全通过时也发 pass 事件
 ```
 
@@ -127,9 +131,12 @@ api 探活失败看 uvicorn 日志；portal 失败先确认 nginx 容器与反�
 | `DATABASE_URL` | 本地 5432 | SQLAlchemy 连接（Alembic 同用） |
 | `REDIS_URL` | redis://localhost:6379/0 | Celery broker |
 | `PGSTAC_DSN` | 空 | pgSTAC 编目直连（psycopg 原生 DSN） |
-| `STORAGE_ROUTE` | object | object（Ceph RGW 主选）/ file（CephFS·NFS 备选） |
-| `S3_ENDPOINT` 等 | localhost:9000 | 对象存储 endpoint / 桶三档 / 凭据 / region |
-| `STORAGE_DIR` | ./var/storage | file 路线本地落盘目录（object 路线忽略；另有 `STORAGE_WARM_DIR` / `STORAGE_COLD_DIR` 对应温/冷档） |
+| `STORAGE_CONFIG` | 容器内 `/srv/config/storage.yaml` | 存储映射文件路径（compose 把仓库里的 `backend/config/storage.yaml` 只读挂到这里） |
+| `STORAGE_ROUTE` | file（compose 现状；配置文件默认 local） | file（本地/共享目录）/ object（Ceph RGW 等 S3 兼容） |
+| `STORAGE_ROOT` | /data（compose） | file 路线的目录根；`local.dirs` 里的相对名拼在它下面 |
+| `STORAGE_DIR` / `STORAGE_WARM_DIR` / `STORAGE_COLD_DIR` | 空（取配置文件 `local.dirs`） | file 路线逐档覆盖（绝对路径视为独立挂载点） |
+| `S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `S3_WARM_BUCKET` / `S3_COLD_BUCKET` | 配置文件 object 段（localhost:9000 / us-east-1 / geodata-hot / -warm / -cold） | 仅 object 路线：endpoint、region、三档桶名 |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | 空 | 仅 object 路线：凭据（变量名由 `object.access_key_env` / `secret_key_env` 声明） |
 | `PUBLIC_BASE_URL` | 空 | 门户下载入口前缀（STAC 链接与下载入口同用；生产填 https 对外地址） |
 | `ALERT_WEBHOOK_URLS` / `ALERT_WEBHOOK_TIMEOUT` / `ALERT_WEBHOOK_RETRIES` | 空 / 10 / 3 | 水位告警 webhook 多路送达与重试（应用内水位告警与部署巡检共用） |
 | `DEFAULT_CATEGORY_CODE` | elevation | 入库未指定分类时的兜底分类（须存在于分类字典，否则 worker 跳过落盘并告警） |
@@ -141,7 +148,8 @@ api 探活失败看 uvicorn 日志；portal 失败先确认 nginx 容器与反�
 
 - **迁移报 schema 异常 / 表建错 schema**：确认使用本仓库 `alembic upgrade head`
   而非手工 DDL；`migrations/env.py` 与 0001/0002 迁移已内置 `SET search_path TO public`。
-- **建桶脚本报缺少 S3 凭据**：dev 下未继承 compose 环境时，直接
-  `S3_ENDPOINT=http://localhost:9000 S3_ACCESS_KEY=geoadmin S3_SECRET_KEY=geodata-secret-123 bash deploy/deploy.sh bootstrap`。
-- **重复执行**：`infra` 幂等；`migrate` 幂等；`bootstrap` 幂等（桶已存在视为成功）；
+- **bootstrap 报 `file 路线缺少 X 档目录配置` / `object 路线缺少凭据`**：前者查 `storage.yaml` 的
+  `local.dirs` 是否三层齐全（或被覆盖成空值），后者按提示注入 `object.access_key_env` 声明的变量；
+  dev 下不注入凭据就跑 file 路线即可（`STORAGE_ROUTE=file bash deploy/deploy.sh bootstrap`）。
+- **重复执行**：`infra` 幂等；`migrate` 幂等；`bootstrap` 幂等（目录/桶已存在视为成功，自检键跑完即删）；
   `app` 重建不存在的容器、已在跑的不动。

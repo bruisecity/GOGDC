@@ -1,6 +1,10 @@
 # Geodata 开发环境（W1 基座）
 # 用法：docker compose up -d db redis && docker compose up api
 # 注意：pgstac 镜像 tag 建议评审后锁定具体小版本（2026-11 检索时点最新 v0.10.x）
+#
+# 存储架构（W10）：不再依赖 MinIO 镜像（上游 minio/minio 已停止分发社区镜像），
+# 走本地磁盘路线：热/温/冷三档各一个卷，映射写在 backend/config/storage.yaml
+# （该文件挂载进 api/worker 容器，改映射后 `docker compose restart api worker` 即可生效）。
 services:
   db:
     image: ghcr.io/stac-utils/pgstac:latest
@@ -33,57 +37,31 @@ services:
       timeout: 3s
       retries: 10
 
-  # W5：对象存储三档桶宿主（dev 联调环境；生产换 Ceph RGW）
-  # 起环境后先建桶：S3_ENDPOINT=http://localhost:9000 S3_ACCESS_KEY=geoadmin   #   S3_SECRET_KEY=geodata-secret-123 python3 scripts/s3_bootstrap.py
-  #
-  # 镜像（2026-12-11 换源）：上游社区镜像 minio/minio 已停止分发（Docker Hub 条目下架、
-  # quay.io 自 2026-09 起对匿名拉取拒绝），继续引用会让 `docker compose up` 直接卡在拉取。
-  # 默认改用社区维护的 MinIO 分支 SILO（pgsty/silo）：保留 S3 API、MINIO_ROOT_* 变量、
-  # /data 布局与 /minio/health/live 路由，服务名/卷名/S3_ENDPOINT 均不变。
-  # 要用别的镜像（企业内镜像库、OpenEBS 镜像、chainguard 变体）：
-  #   MINIO_IMAGE=<镜像:tag> docker compose up -d minio
-  minio:
-    image: ${MINIO_IMAGE:-pgsty/silo:latest}
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: geoadmin
-      MINIO_ROOT_PASSWORD: geodata-secret-123
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-    volumes:
-      - minio_data:/data
-    healthcheck:
-      # 两个探针二选一（不同分支镜像带的工具不同）：S3 健康路由 / 自带 mc
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || mc ready local"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
   api:
     build: ./backend
     environment:
       APP_ENV: dev
       DATABASE_URL: postgresql+psycopg://postgres:geodata@db:5432/geodata
       REDIS_URL: redis://redis:6379/0
-      STORAGE_ROUTE: object
-      # W5：对象存储三档桶（dev=compose 内 MinIO；生产换 Ceph RGW endpoint 与凭据）
-      S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: geoadmin
-      S3_SECRET_KEY: geodata-secret-123
-      S3_REGION: us-east-1
+      # W10：本地磁盘路线；三档落点由 storage.yaml 的 local.dirs 决定，
+      # 这里只给根目录（相对名 hot/warm/cold 拼到 /data 下）
+      STORAGE_ROUTE: file
+      STORAGE_ROOT: /data
       # W5+：水位告警 webhook 送达（逗号分隔多路；空=仅审计日志通道）
       ALERT_WEBHOOK_URLS: ""
       ALERT_WEBHOOK_RETRIES: "3"
       ALERT_WEBHOOK_TIMEOUT: "10"
-      # W3：pgSTAC 编目直连 + 本地落盘目录 + 门户下载入口前缀
+      # W3：pgSTAC 编目直连 + 门户下载入口前缀
       PGSTAC_DSN: postgresql://postgres:geodata@db:5432/geodata
-      STORAGE_DIR: /data/storage
       PUBLIC_BASE_URL: http://localhost:8000
     ports:
       - "8000:8000"
     volumes:
-      - storage_data:/data/storage
+      # 存储映射配置文件：运维改映射不必重建镜像
+      - ./backend/config/storage.yaml:/srv/config/storage.yaml:ro
+      - storage_hot:/data/hot
+      - storage_warm:/data/warm
+      - storage_cold:/data/cold
     depends_on:
       db:
         condition: service_healthy
@@ -99,19 +77,18 @@ services:
       DATABASE_URL: postgresql+psycopg://postgres:geodata@db:5432/geodata
       REDIS_URL: redis://redis:6379/0
       PGSTAC_DSN: postgresql://postgres:geodata@db:5432/geodata
-      STORAGE_DIR: /data/storage
-      # W5：生命周期迁移/水位巡检 worker 走 object 路线（dev=compose 内 MinIO）
-      STORAGE_ROUTE: object
-      S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: geoadmin
-      S3_SECRET_KEY: geodata-secret-123
-      S3_REGION: us-east-1
+      # W10：采集落盘 / 生命周期迁移同走本地三档目录（与 api 同一份映射）
+      STORAGE_ROUTE: file
+      STORAGE_ROOT: /data
       # W5+：worker 每小时水位巡检同步走 webhook 送达（与 api 同口径）
       ALERT_WEBHOOK_URLS: ""
       ALERT_WEBHOOK_RETRIES: "3"
       ALERT_WEBHOOK_TIMEOUT: "10"
     volumes:
-      - storage_data:/data/storage
+      - ./backend/config/storage.yaml:/srv/config/storage.yaml:ro
+      - storage_hot:/data/hot
+      - storage_warm:/data/warm
+      - storage_cold:/data/cold
     depends_on:
       db:
         condition: service_healthy
@@ -143,5 +120,7 @@ services:
 
 volumes:
   pgdata:
-  storage_data:
-  minio_data:
+  # W10：三档物理落点各一个卷；生产可改成宿主机目录 / 独立磁盘挂载
+  storage_hot:
+  storage_warm:
+  storage_cold:

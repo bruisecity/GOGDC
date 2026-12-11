@@ -13,15 +13,16 @@
 - **W8 前置冲刺（P0-1 / P0-2 / P1-3 / P1-4 / P1-5）已完成**：采集层声明式映射 + 协议族抽象 + 源注册表配置化 + 认证插件分离 + STAC 生态对齐。详见 `docs/W8-P0-P1-COLLECT-DECLARATIVE.md`。
 - 远端 `main` 已包含本轮变更（提交以 `git log -1` 为准），CI 三 job（backend / frontend / migrate-smoke）全绿。
 - **W9 发布手册已固化**：`docs/W9-DEPLOY-RUNBOOK.md`——发布前检查表、逐步判据、故障处置、升级回滚与 18 条注意事项；`deploy/README.md` 已指向该手册。
-- **W9 首跑（真实 Docker 栈）已跑两轮，卡点均已回填**：① 第一轮卡在 `docker compose build` 的 `DeadlineExceeded`（发布机到 `registry-1.docker.io` 出网超时，非代码问题）→ 手册补「镜像可得」检查项、首跑脚本改为 build 前逐镜像预取；② 第二轮预取正常（docker.io / ghcr.io 均通），仅 `minio/minio:latest` 拉不到（上游已停止分发社区镜像）→ compose 默认镜像改 `${MINIO_IMAGE:-pgsty/silo:latest}`（社区维护的 MinIO 分支，服务名/卷名/端口/健康路由不变），本次不启用的镜像在 S1 记 SKIP 而非 FAIL，并修正 `use_minio` 把 dev 默认端点 `http://minio:9000` 误判成外部存储的问题。**首跑仍未走完 S2 之后**（等发布机下一轮实测）。
-- 测试基线：后端 **367 passed / 6 skipped**（W6 基线 273 + 本轮新增 94）；前端 7 项单测 + vite build 通过。
+- **W9 首跑（真实 Docker 栈）已跑两轮，卡点均已回填**：① 第一轮卡在 `docker compose build` 的 `DeadlineExceeded`（发布机到 `registry-1.docker.io` 出网超时，非代码问题）→ 手册补「镜像可得」检查项、首跑脚本改为 build 前逐镜像预取；② 第二轮预取正常（docker.io / ghcr.io 均通），仅 `minio/minio:latest` 拉不到（`manifest unknown`，上游已停止分发社区镜像；同批其余五张镜像全部成功）。
+- **W10 存储架构调整（2026-12-11）：MinIO 技术栈判定为不可沿用**。不再换社区分支续命，`docker-compose.yml` 移除对象存储服务（6 个服务：db / redis / api / worker / beat / portal），dev / 联调改为**本地磁盘三档目录 + 配置文件映射**：`backend/config/storage.yaml`（version 1）声明 `route`、三档逻辑桶名、`local.root` 与 `local.dirs`（值可相对拼 root、也可绝对路径单独挂盘），关到 `storage_hot` / `storage_warm` / `storage_cold` 三个命名卷。优先级为环境变量（凭据 / 临时覆盖）> 文件 > 内置默认。生效映射与三档可写性统一由 `python -m app.tools.storage_check`（`--ensure` / `--probe`）打印与自检，`deploy/deploy.sh bootstrap` 与 `deploy/healthcheck.sh` 共用同一入口；生产仍走 `object` 路线接 Ceph RGW（凭据只写环境变量名，不落配置文件）。**发布机侧下一轮实测待补**（S2 之后的真机行为本地无法验证）。
+- 测试基线：后端 **385 passed / 6 skipped**（W9 起新增存储配置与落点自检用例）；前端单测 + vite build 通过。
 - 仓库无未推送改动；`.gitignore` 已覆盖 `backend/var/`、`frontend/dist/` 运行产物。
 
 ## 三、已完成内容（按周）
 
 | 周 | 交付 | 关键证据 |
 | --- | --- | --- |
-| W1 | 仓库骨架、FastAPI 基座、docker-compose（pgstac/redis/minio）、三 job CI | `/healthz` 探活；Hello 接口可部署 |
+| W1 | 仓库骨架、FastAPI 基座、docker-compose（六服务，W10 起无对象存储容器）、三 job CI | `/healthz` 探活；Hello 接口可部署 |
 | W2 | 数据层基座：Alembic 迁移、RBAC（5 角色×8 资源）、认证、USGS 单源采集上半程 | STAC API 空响应可查；登录鉴权可用 |
 | W3 | 切片 0 下半程：pgSTAC 编目、`/stac/v1` 目录检索、下载链路 | 一条 USGS 数据从采集到可检索可下载（端到端闭环） |
 | W4 | 安全检测流水线（四类规则）、隔离区（处置五步状态机）、审计日志、门户前端（React+Vite） | 不合格数据进隔离区；审计可查 |

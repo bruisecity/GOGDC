@@ -15,7 +15,10 @@ W2 验收口径（设计稿）与逐条落地：
 
 - **`/readyz` 真实探测**（`app/core/probes.py`，替代 W1 的 pending 桩）：
   database（SELECT 1 + pgstac schema 存在性）、redis（PING，客户端未装时显式降级）、
-  storage（S3 端点可达性，MinIO 根路径 403 视为在线）。任一失败 → HTTP 503。
+  storage（**按 `STORAGE_ROUTE` 分流**：`file`/`local` 检查三档目录存在且可写
+  ——非变更性，不写盘；`object` 探测 S3 端点 HTTP，`<500` 视为在线，403 也算
+  在线。W10 起 dev 栈为本地磁盘三档目录，配置见 `backend/config/storage.yaml`）。
+  任一失败 → HTTP 503。
 - **Alembic 迁移框架**（`backend/alembic.ini` + `backend/migrations/`）：
   baseline revision 执行 `sql/000+001`（SQL 文件仍是唯一事实来源，与
   `tests/test_schema_sync.py` 一致性门禁对齐）；后续结构变更一律新增 revision。

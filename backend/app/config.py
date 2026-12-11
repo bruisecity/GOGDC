@@ -1,7 +1,15 @@
-"""应用配置：全部经环境变量注入，本地默认值只用于开发环境。"""
+"""应用配置：存储架构读 `backend/config/storage.yaml`，其余仍经环境变量注入。
+
+W10 变更：存储路线与热/温/冷三档落点从「三个环境变量」改为**配置文件映射**
+（backend/config/storage.yaml），环境变量只保留凭据注入与临时覆盖的能力。
+配置解析见 `app/core/storage_config.py`；生效结果用
+`python -m app.tools.storage_check` 打印。
+"""
 from __future__ import annotations
 
 import os
+
+from .core.storage_config import StorageConfigError, load_storage_config
 
 
 class Settings:
@@ -17,22 +25,38 @@ class Settings:
         )
         # 消息队列（Celery broker，异步链路：采集→检测→编目→存储）
         self.redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-        # 存储路线：object（Ceph RGW / 兼容 S3）或 file（CephFS/NFS 挂载），
-        # 依据技术方案第四章：存储层与路线解耦，storage_key 始终存相对键。
-        self.storage_route = os.getenv("STORAGE_ROUTE", "object")
-        self.s3_endpoint = os.getenv("S3_ENDPOINT", "http://localhost:9000")
-        self.s3_bucket = os.getenv("S3_BUCKET", "geodata-hot")
-        # W3：本地落盘目录（file 路线 / 开发环境）；storage_key 始终存相对键
-        self.storage_dir = os.getenv("STORAGE_DIR", "./var/storage")
-        # W5：file 路线三档目录（热档沿用 STORAGE_DIR，向后兼容 W3 落盘路径）
-        self.storage_warm_dir = os.getenv("STORAGE_WARM_DIR", "./var/storage-warm")
-        self.storage_cold_dir = os.getenv("STORAGE_COLD_DIR", "./var/storage-cold")
-        # W5：object 路线三桶 + S3 凭据（Ceph RGW / MinIO，SigV4 签名）
-        self.s3_warm_bucket = os.getenv("S3_WARM_BUCKET", "geodata-warm")
-        self.s3_cold_bucket = os.getenv("S3_COLD_BUCKET", "geodata-cold")
-        self.s3_access_key = os.getenv("S3_ACCESS_KEY", "")
-        self.s3_secret_key = os.getenv("S3_SECRET_KEY", "")
-        self.s3_region = os.getenv("S3_REGION", "us-east-1")
+
+        # ---- 存储架构（W10）：配置文件声明路线与三档映射，环境变量可覆盖 ----
+        # 配置缺失 / 格式非法 / 映射不完整一律启动即失败：宁可起不来，也不能把对象
+        # 落进一个没人预期的目录（storage_key 一旦落到错的盘上，迁移与备份都会失真）。
+        try:
+            storage_cfg = load_storage_config()
+        except StorageConfigError as exc:
+            raise RuntimeError(f"存储配置加载失败：{exc}") from exc
+        self.storage_config_path = storage_cfg.config_path
+        # 解析结果整体保留：运维命令需要看到每个落点的来源（config / env:XXX）
+        self.storage_config = storage_cfg
+        # 路线：file（本地磁盘 / 已挂载目录）或 object（S3 兼容，如 Ceph RGW）
+        self.storage_route = storage_cfg.route
+        self.storage_route_source = storage_cfg.route_source
+        # 三档目录（file 路线生效）：热档沿用 W3 的 STORAGE_DIR 语义
+        self.storage_tier_dirs = storage_cfg.tier_dirs
+        self.storage_dir = self.storage_tier_dirs.get("热", "")
+        self.storage_warm_dir = self.storage_tier_dirs.get("温", "")
+        self.storage_cold_dir = self.storage_tier_dirs.get("冷", "")
+        # 三档逻辑桶名（控制台桶清单 / 生命周期策略 / object 路线的物理桶）
+        self.s3_buckets = storage_cfg.buckets
+        self.s3_bucket = self.s3_buckets["热"]
+        self.s3_warm_bucket = self.s3_buckets["温"]
+        self.s3_cold_bucket = self.s3_buckets["冷"]
+        # 对象存储端点与 region；凭据只从配置声明的环境变量名读取值
+        self.s3_endpoint = storage_cfg.endpoint
+        self.s3_region = storage_cfg.region
+        self.s3_access_key_env = storage_cfg.access_key_env
+        self.s3_secret_key_env = storage_cfg.secret_key_env
+        self.s3_access_key = os.getenv(storage_cfg.access_key_env, "")
+        self.s3_secret_key = os.getenv(storage_cfg.secret_key_env, "")
+
         # W3：pgSTAC 直连 DSN（业务库同库；空 = 未启用编目，STAC 路由回空响应）
         self.pgstac_dsn = os.getenv("PGSTAC_DSN", "")
         # W3：STAC item 资产里的下载入口前缀（门户公网地址）

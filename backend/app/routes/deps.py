@@ -7,13 +7,17 @@ from fastapi import Depends
 from ..config import settings
 from ..core.auth import PrincipalDep, SessionDep  # noqa: F401
 from ..services.catalog import PgstacCatalogClient
-from ..services.storage import BlobStore, LocalBlobStore
-from ..services.tiering import TieredBlobStores, default_tier_stores
+from ..services.storage import BlobStore
+from ..services.tiering import TieredBlobStores, default_store, default_tier_stores
 
 
 def get_blob_store() -> BlobStore:
-    """存储抽象装配：开发/file 路线用本地实现；生产注入 S3 兼容实现。"""
-    return LocalBlobStore(settings.storage_dir)
+    """单档（热）存储装配：file 路线落本地目录，object 路线落 S3 热桶。
+
+    落点由 backend/config/storage.yaml 决定（环境变量可覆盖），与分层装配同源，
+    不再无条件返回本地实现——否则 object 路线下下载会去读一个空目录。
+    """
+    return default_store("热")
 
 
 def get_tier_stores() -> TieredBlobStores:

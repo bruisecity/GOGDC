@@ -63,37 +63,35 @@ class TieredBlobStores:
         return stored
 
 
-def default_tier_stores() -> TieredBlobStores:
-    """按配置装配三档存储（worker / 控制台触发用）。
+def default_store(tier: str) -> BlobStore:
+    """按配置装配单档存储（下载 / 采集落盘热路径用，不必装配全部三档）。
 
-    file 路线：三档各一个本地目录（热档沿用 W3 的 STORAGE_DIR，向后兼容）；
-    object 路线：S3 兼容三桶（endpoint 同一集群）。
+    落点来自 `backend/config/storage.yaml` 解析后的生效值（环境变量可覆盖）：
+    file 路线 → 该档本地目录；object 路线 → 该档逻辑桶对应的 S3 桶。
     """
     from ..config import settings
 
+    if tier not in TIERS:
+        raise StorageTierError(f"未知层级: {tier!r}")
     if settings.storage_route == "file":
-        return TieredBlobStores(
-            {
-                "热": LocalBlobStore(settings.storage_dir),
-                "温": LocalBlobStore(settings.storage_warm_dir),
-                "冷": LocalBlobStore(settings.storage_cold_dir),
-            }
-        )
+        directory = settings.storage_tier_dirs.get(tier)
+        if not directory:
+            raise BlobStoreError(
+                f"file 路线缺少 {tier} 档目录配置（检查 storage.yaml 的 local.dirs）"
+            )
+        return LocalBlobStore(directory)
     if not settings.s3_access_key or not settings.s3_secret_key:
-        raise BlobStoreError("object 路线需配置 S3_ACCESS_KEY / S3_SECRET_KEY")
-    return TieredBlobStores(
-        {
-            "热": S3CompatBlobStore(
-                settings.s3_endpoint, settings.s3_bucket,
-                settings.s3_access_key, settings.s3_secret_key, region=settings.s3_region,
-            ),
-            "温": S3CompatBlobStore(
-                settings.s3_endpoint, settings.s3_warm_bucket,
-                settings.s3_access_key, settings.s3_secret_key, region=settings.s3_region,
-            ),
-            "冷": S3CompatBlobStore(
-                settings.s3_endpoint, settings.s3_cold_bucket,
-                settings.s3_access_key, settings.s3_secret_key, region=settings.s3_region,
-            ),
-        }
+        raise BlobStoreError(
+            "object 路线缺少凭据：请注入环境变量 "
+            f"{settings.s3_access_key_env} / {settings.s3_secret_key_env}"
+            "（变量名由 backend/config/storage.yaml 的 object 段声明）"
+        )
+    return S3CompatBlobStore(
+        settings.s3_endpoint, settings.s3_buckets[tier],
+        settings.s3_access_key, settings.s3_secret_key, region=settings.s3_region,
     )
+
+
+def default_tier_stores() -> TieredBlobStores:
+    """按配置装配三档存储（worker / 控制台触发 / 生命周期迁移用）。"""
+    return TieredBlobStores({tier: default_store(tier) for tier in TIERS})

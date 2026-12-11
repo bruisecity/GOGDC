@@ -32,7 +32,7 @@ def _smallint_as_integer(type_, compiler, **kw):
 
 from app.models import AppUser, Base, DataSource, DatasetCategory, Node, Role
 from app.core.auth import generate_api_key, hash_api_key, hash_password
-from app.services.storage import LocalBlobStore
+from app.services.tiering import default_store
 
 DB_PATH = "sqlite:///./var/loadtest.db"
 if os.path.exists("./var/loadtest.db"):
@@ -73,7 +73,7 @@ db.commit()
 
 # 检测通过数据集：4 MiB blob
 payload = os.urandom(4 * 1024 * 1024)
-store = LocalBlobStore("./var/storage")
+store = default_store("热")  # 落点与 API / worker 同源（storage.yaml 的生效热档）
 key = "w7-loadtest/dataset-1.bin"
 store.put(key, payload)
 
