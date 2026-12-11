@@ -308,3 +308,28 @@ bash deploy/diag.sh worker beat  # 指定服务
 - [ ] `bash deploy/healthcheck.sh` → `RESULT: PASS`（11 项）
 - [ ] crontab 已装，`var/healthcheck.log` 可写且已纳入轮转
 - [ ] 备份演练 / 压测按计划排期，未执行项已记录
+
+---
+
+## 10. 首跑记录（2026-12-11，PASS）
+
+真机环境：单机 Docker（`api` / `worker` / `beat` / `portal` / `db` / `redis` 六服务，宿主端口 api=8010、portal=4183）。四轮首跑的过程与判据如下——前三条是**手册本身没覆盖到的卡点**，均已回填到第 7 节与相关脚本，不是"环境运气问题"：
+
+| 轮次 | 卡在 | 首行证据 | 回填内容 |
+| --- | --- | --- | --- |
+| 1 | `docker compose build` | `DeadlineExceeded`（发布机到 docker.io 出网超时） | 手册加「镜像可得」判据与 registry-mirrors / save-load 处置 |
+| 2 | S1 镜像预取 | `docker pull minio/minio:latest` → `manifest unknown`（上游停止分发社区镜像） | W10：MinIO 判定不可沿用，栈内移除对象存储，改本地磁盘三档 + `storage.yaml` 映射 |
+| 3 | S5 起应用 | `Bind for 0.0.0.0:8000 failed: port is already allocated`（Portainer EE 占 8000） | 宿主端口参数化（默认 8010/4183）+ S0 端口前置检查 |
+| 4 | S9 巡检 | `容器运行态:worker/beat` FAIL，日志首行 `ModuleNotFoundError: No module named 'packaging'` | `requirements.txt` 补 `packaging>=23` + `tests/test_worker_boot.py` 五个守卫用例 + §7 处置改写 |
+
+**最终一轮通过的全部判据（原文摘录，未加工）**
+
+- S0–S4：静态自检全 PASS（含 `storage.yaml 含三档映射声明`）；五张镜像本地可得；db `pg_isready`、redis `PONG` 就绪；`alembic upgrade head` 退出码 0（16 张业务表）；三档落点写读删自检 PASS。
+- 生效存储映射（`python -m app.tools.storage_check`）：
+  `路线 file（来源 env:STORAGE_ROUTE）`、`热 geodata-hot(config) → dir:/data/hot`、`温 → dir:/data/warm`、`冷 → dir:/data/cold`，`RESULT: PASS`。
+- 容器态：`api / beat / db / portal / redis / worker` 全部 `running`；端口独占：`gogdc-api-1 0.0.0.0:8010->8000`、`gogdc-portal-1 0.0.0.0:4183->80`。
+- `bash deploy/healthcheck.sh` → `巡检结果: 11/11 项通过，0 项故障` / `RESULT: PASS`（db、redis、storage 三档可写、`api /healthz`、portal 首页 + 六个容器运行态）。
+
+**尚未实测（不要当成已验证）**：crontab 装机与 `var/healthcheck.log` 轮转、`pg_dump` 异机留存、pystac-client 外部检索、备份演练与压测、Ceph RGW 生产接入——这几项属发布后动作，首跑只覆盖到服务可用与巡检通过。
+
+**代码基线**：`main` @ `562639d`，CI 三个 job 全绿（backend / frontend / migrate-smoke），本地等价门禁 `bash scripts/ci-local.sh` exit 0，后端 `390 passed / 6 skipped`。

@@ -56,8 +56,15 @@ done
 
 echo
 echo "---- 4. api /readyz ----"
-curl -sS --max-time 5 "http://localhost:${API_PORT}/readyz" 2>&1 | head -c 600
+# api 刚 restart 时（Up <1s）会 Connection reset，这与"服务坏掉"不同：最多重试 3 次、间隔 2s
+readyz=""
+for _ in 1 2 3; do
+  readyz=$(curl -sS --max-time 5 "http://localhost:${API_PORT}/readyz" 2>&1) && break
+  sleep 2
+done
+printf '%s\n' "$readyz" | head -c 600
 echo
+[ -z "$readyz" ] && echo "  （/readyz 仍不可达：确认 api 已 Up 超过几秒，再看上面第 3 节日志）"
 
 echo
 echo "---- 5. 生效存储映射（只读打印，不建目录） ----"
