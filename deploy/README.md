@@ -83,6 +83,10 @@ bash deploy/deploy.sh       # 全流程一键编排
   `api worker beat portal`；worker/beat 停机窗口内采集任务由 Redis 队列与 cron 到期
   判定兜底（错过的周期下一轮补判）。
 
+## 4.1 出问题先取证
+
+`bash deploy/diag.sh` 是只读诊断（容器状态 + 退出码 + 日志尾部 + `/readyz` + 存储映射 + 端口占用），自解析仓库根、带 `-f` compose 文件，不依赖当前目录；只打印不改状态，退出码恒 0。
+
 ## 5. 每日健康巡检与故障告警
 
 `deploy/healthcheck.sh`：部署环境巡检 + 故障告警，可手动运行，也可经 crontab 每日调度。

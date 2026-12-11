@@ -181,6 +181,15 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 
 ## 7. 故障处置（按巡检/探针项对位）
 
+**先取证再对症**：容器"启动了但退出 / 没在运行"这类问题，直接跑只读诊断脚本——它自带仓库根解析与 `-f` compose 文件，**从任意目录执行都有效**，一次打印容器状态、退出码、各服务日志尾部、`/readyz`、生效存储映射、宿主端口占用：
+
+```bash
+bash deploy/diag.sh              # 只看状态异常的服务
+bash deploy/diag.sh worker beat  # 指定服务
+```
+
+若 `docker compose` 报 `no configuration file provided: not found`，说明命令不是在仓库根执行的——compose 默认只读**当前目录**下的文件。要么 `cd` 到仓库根，要么显式带文件：`docker compose -f /path/to/GOGDC/docker-compose.yml ps --all`（`deploy/diag.sh` 已替你处理）。
+
 | 现象 | 首查 | 处置 |
 | --- | --- | --- |
 | `db pg_isready` FAIL | `docker compose logs db`；磁盘余量；`pgdata` 卷是否被误删 | 恢复卷/扩盘后重启 db；不要在库未起时跑 migrate |

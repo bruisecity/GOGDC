@@ -95,7 +95,7 @@ preflight_static() {
 
   local f
   for f in backend/Dockerfile frontend/Dockerfile frontend/nginx.conf backend/config/storage.yaml \
-           backend/config/sources.yaml backend/requirements.txt deploy/deploy.sh deploy/healthcheck.sh; do
+           backend/config/sources.yaml backend/requirements.txt deploy/deploy.sh deploy/healthcheck.sh deploy/diag.sh; do
     if [ -f "$f" ]; then ok "文件存在：$f"; else bad "缺少 $f（镜像构建或引导会失败）"; fi
   done
 
