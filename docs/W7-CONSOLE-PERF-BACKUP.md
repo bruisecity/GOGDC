@@ -42,6 +42,12 @@ python3 scripts/loadtest.py --base-url http://127.0.0.1:8000 \
   --download-workers 16 --download-seconds 10 --download-min-concurrency 10
 ```
 
+**W9 首跑后复测（2026-12-11，同口径沙箱）**：检索 `200 请求 / 并发 8` → `p50=7.43ms
+p95=21.74ms p99=37.38ms errors=0`；下载 `16 worker / 10s / 4 MiB 对象` →
+`successes=849 errors=0 max_concurrent=16 throughput=356.1MB/s`，两段 `RESULT: PASS`。
+数字差异来自并发数（8 vs 16）与当次沙箱负载，**仍属空目录 + 本地磁盘口径**，
+发布机需按 `docs/W9-DEPLOY-RUNBOOK.md` §11.4 复跑。
+
 ## 备份恢复演练
 
 `scripts/backup/backup_restore_drill.sh`（bash + psql/pg_dump，无第三方依赖），业务表范围口径：

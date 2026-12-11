@@ -159,12 +159,13 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | 依赖就绪 | `curl -fsS http://localhost:8010/readyz` | 200，`database` 含 `pgstac=yes`、`redis` 含 `ping=pong`、`storage` file 路线三档 ok / object 路线 status <500 |
 | 门户可用 | 浏览器打开 `http://localhost:4183/` 与 `#/console` | 页面渲染，八面板可打开，无接口报错 |
 | STAC 发现链 | `curl -s http://<portal>/stac/v1/` | `links` 含 `rel=search` 的 POST 与 GET，media type `application/geo+json` |
-| 生态接入 | pystac-client 指向 `http://<portal>/stac/v1` 做一次 `search` | 返回 FeatureCollection；条目 `assets` 的 href 可下载 |
+| 生态接入 | `python3 -m pip install "pystac-client>=0.8,<0.9"`；`python3 backend/scripts/stac_external_search.py --stac-url http://localhost:8010/stac/v1` | 输出 `RESULT: PASS` + exit 0（检索 FeatureCollection 且抽检资产可下载）；目录为空时输出 `RESULT: PASS(空目录)` + exit 5 —— 协议链路通过、资产下载未验证，采到数据后用 `--require-items` 复跑 |
 | 采集通道 | `POST /harvest/dispatch/run` 或等 beat 300s 一轮；`GET /harvest/dispatch/status` | `active_sources = ["usgs","gbif","esa"]`，健康度可查，失败分类有值 |
 | 存储链路 | 触发一次采集后查三档落点：file 看 `/data/hot` 下对象文件，object 看桶内对象；再 `GET /api/...` 下载链接 | 对象落对应档、下载链接取 `PUBLIC_BASE_URL` 前缀且可访问 |
 | 巡检 | `bash deploy/healthcheck.sh` | `RESULT: PASS`，exit 0（12 项） |
-| 备份演练 | `bash backend/scripts/backup/backup_restore_drill.sh "<dsn>"` | 输出 `RESULT: PASS` |
-| 压测（可选） | `backend/scripts/loadtest.py` | 记录 P95 与下载并发；口径限制见 `docs/W7-CONSOLE-PERF-BACKUP.md` |
+| 备份演练（业务库） | `bash backend/scripts/backup/backup_restore_drill.sh "<dsn>"` | 输出 `RESULT: PASS —— 备份前/恢复后行数一致`（破坏性口径，见 §6） |
+| 备份演练（存储三档） | `bash scripts/backup_drill.sh`（`STORAGE_MODE=auto` 自动从运行中的 `api` 容器取流；没有 docker 时走宿主目录） | 输出 `[5/5] 演练通过`，exit 0，`DRILL-REPORT.txt` 落盘；`SKIP_PG=1` 只演练存储层 |
+| 压测（可选） | 检索：`python3 backend/scripts/loadtest.py --base-url http://localhost:8010 --search-requests 200 --search-concurrency 8`；下载：另加 `--api-key <gk_...> --dataset-id 1 --download-workers 16 --download-seconds 10` | 检索 `p95 < 1000ms` 且 `errors=0`；下载 `max_concurrent >= 10` 且 `errors=0`；末行 `RESULT: PASS`（口径限制见 `docs/W7-CONSOLE-PERF-BACKUP.md`） |
 
 ---
 
@@ -174,7 +175,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 - **告警**：`ALERT_WEBHOOK_URLS` 逗号分隔多路，逐路独立送达；每路上限 `ALERT_WEBHOOK_RETRIES`（默认 3）次，重试间隔为 `0.5s × 已失败次数`（默认 3 次时实际只等 0.5s、1s），HTTP 2xx 视为送达成功，单次超时 `ALERT_WEBHOOK_TIMEOUT`（默认 10s）。未配 webhook 时仅落日志，**巡检失败不会通知任何人**。
 - **全通过也通知**：`HEALTHCHECK_NOTIFY_OK=1` 才会发 `deploy-healthcheck-pass` 事件。
 - **日志**：巡检写 `var/healthcheck.log`，需接 logrotate 或定期清理；应用日志走 `docker compose logs <svc>`。
-- **备份**：`backup_restore_drill.sh` 的灾难口径是「DROP 全部业务表后从备份恢复、行数逐一核对」，**破坏性**，只在低峰、独立实例执行；生产另需把 `pg_dump` 产物按异地留存策略归档。
+- **备份**：完整备份 = **业务库 + 存储三档**，两份都要。`backup_restore_drill.sh` 是库的灾难口径（「DROP 全部业务表后从备份恢复、行数逐一核对」），**破坏性**，只在低峰、独立实例执行；存储三档用 `scripts/backup_drill.sh`，W10 起三档是 compose 命名卷，脚本走 `docker compose exec -T api tar` 从运行中的 api 容器直接取流（无需知道卷在宿主哪个路径、不需要 root），`STORAGE_MODE=dir` 保留给开发/CI 的 `./var/storage*`。生产另需把 `pg_dump` 与 tar 产物按异地留存策略归档。
 - **周期任务**：beat 每 300s 派发一轮（cron 到期判定在服务层，与轮询间隔解耦）、每小时水位巡检、每日生命周期迁移。改调度只动配置，不改代码。
 
 ---
@@ -208,6 +209,7 @@ bash deploy/diag.sh worker beat  # 指定服务
 | `/readyz` 503 | 读 `checks` 三项明细 | 按失败项分别处置：database → 连接串/账号/库；redis → broker；storage → file 路线查卷挂载与目录可写，object 路线查 RGW endpoint 与网络 |
 | `/readyz` 200 但 `pgstac=no` | 迁移是否跑过、pgstac schema 是否装载 | 跑 `alembic upgrade head`；确认 pgstac 镜像初始化完成（`information_schema.schemata` 里有 `pgstac`） |
 | STAC 检索为空但服务健康 | `PGSTAC_DSN` 是否为空 | 配 `PGSTAC_DSN` 并重启 api；空值会让 STAC 路由回空响应 |
+| **pystac-client 报 `DoesNotConformTo("ITEM_SEARCH")` / `There is no fallback option available for search`** | `curl -s http://localhost:8010/stac/v1` 看 `conformsTo` 有没有 `https://api.stacspec.org/v1.0.0/item-search` | pystac-client 0.8.6 与 0.9.0 的 ITEM_SEARCH 正则只匹配 `v1.0.*`，落地页只声明 1.1.0 时连 `Client.search()` 都进不去。`app/routes/stac.py` 的 `CONFORMANCE` 现在同时声明 v1.0.0 四项（守卫用例 `test_landing_conformance_declares_v1_0_for_pystac_client`）；改了落地页要重建 api 镜像 |
 | 采集任务连续「凭证失效」 | 对应源的环境变量是否注入到 **worker 与 api** | 补变量后重启容器并重跑任务；该失败 `retryable=False`，不会自愈 |
 | 采集成功但未落盘 | `DEFAULT_CATEGORY_CODE` 是否存在于分类字典 | 补字典行或改用有效编码；worker 日志会有「未配置，跳过落盘」告警 |
 | 迁移报 schema 异常 / 表建错位置 | 是否走了 `alembic upgrade head` | 只用 Alembic；pgstac 镜像会劫持 `search_path`，手工 DDL 会落到错误 schema |
@@ -331,6 +333,110 @@ bash deploy/diag.sh worker beat  # 指定服务
 - 容器态：`api / beat / db / portal / redis / worker` 全部 `running`；端口独占：`gogdc-api-1 0.0.0.0:8010->8000`、`gogdc-portal-1 0.0.0.0:4183->80`。
 - `bash deploy/healthcheck.sh` → `巡检结果: 11/11 项通过，0 项故障` / `RESULT: PASS`（当时口径 11 项；现巡检为 12 项，新增 `portal 反代 /api`。db、redis、storage 三档可写、`api /healthz`、portal 首页 + 六个容器运行态）。
 
-**尚未实测（不要当成已验证）**：crontab 装机与 `var/healthcheck.log` 轮转、`pg_dump` 异机留存、pystac-client 外部检索、备份演练与压测、Ceph RGW 生产接入——这几项属发布后动作，首跑只覆盖到服务可用与巡检通过。
+**尚未实测（不要当成已验证）**：crontab 装机与 `var/healthcheck.log` 轮转、`pg_dump` 异机留存、Ceph RGW 生产接入——这几项属发布后动作，首跑只覆盖到服务可用与巡检通过。STAC 外部检索、备份演练、压测已在首跑后补做，执行记录见 §11（沙箱口径，发布机口径仍未验证）。
 
 **代码基线**：`main` @ `562639d`，CI 三个 job 全绿（backend / frontend / migrate-smoke），本地等价门禁 `bash scripts/ci-local.sh` exit 0，后端 `390 passed / 6 skipped`。
+
+
+---
+
+## 11. STAC 外部检索与备份压测执行记录（2026-12-11）
+
+首跑通过后按 §5 补做三项发布后动作：STAC 外部检索、备份演练（库 + 存储三档）、压测。执行环境是**沙箱（2 vCPU，SQLite 起真实 API 实例，无 pgSTAC、目录为空）**，下面数字是**代码链路验证口径，不是发布机容量口径**；真正要用来做容量判断的数字只能在发布机、有真实数据时跑出来。
+
+**11.1 STAC 外部检索（pystac-client 0.8.6）— 发现并修复一个互操作缺陷**
+
+| 步骤 | 结果 |
+| --- | --- |
+| 首次对 `http://127.0.0.1:8000/stac/v1` 检索 | **FAIL（exit 1）**：`DoesNotConformTo: Server does not conform to ITEM_SEARCH, There is no fallback option available for search.` 落地页 `conformsTo` 只声明了 `v1.1.0` |
+| 根因 | pystac-client 0.8.6 与 0.9.0 的 `ConformanceClasses.ITEM_SEARCH` 正则为 `https://api.stacspec.org/v1.0.(.*)/item-search`，**只认 v1.0.x**；只声明 1.1.0 时 `Client.search()` 直接抛异常，eodag 同样接不进来 |
+| 修复 | `app/routes/stac.py` 的 `CONFORMANCE` 同时声明 `v1.0.0` 的 core / collections / item-search / ogcapi-features（三档能力在本服务上 1.0.0 与 1.1.0 响应结构兼容）；新增守卫用例 `test_landing_conformance_declares_v1_0_for_pystac_client` |
+| 复跑 | `conformsTo item-search=https://api.stacspec.org/v1.1.0/item-search`、`collections=0`、`/search` 返回 `type=FeatureCollection` 条目=0、耗时 12ms → `RESULT: PASS(空目录)`，**exit 5**（协议通过、资产下载未验证） |
+| 客户端链路对照 | 对公共 STAC（Earth Search v1）同一脚本：`collections=9`、检索 3 条 FeatureCollection、耗时 4262ms、`RESULT: PASS`，exit 0 —— 证明脚本与 pystac-client 链路本身可用；该端点资产是 `s3://` href，故资产下载段未执行 |
+
+判读规则：**exit 0 = 全项通过**（含资产可下载）；**exit 5 = 协议链路通过但目录为空**（不是失败，但不能当成"资产可下载"已验证）；**exit 1 = 有断言失败**。发布机首次采集后务必复跑：
+
+```bash
+python3 -m pip install "pystac-client>=0.8,<0.9"
+python3 backend/scripts/stac_external_search.py \
+    --stac-url http://localhost:8010/stac/v1 \
+    --require-items --json-out var/stac-drill.json
+```
+
+**11.2 备份演练（业务库）— 真实 PostgreSQL 16.2 上跑通灾难口径**
+
+一次性空库（与用户数据无关）用 ORM 建 14 张业务表、写入 6 行样本后执行：
+
+- 备份：`pg_dump` 白名单 14 张表 → 27258 bytes，`业务表 DDL 14/14`；
+- 灾难：`DROP TABLE ... CASCADE` 后业务表剩 0（pgstac/扩展不受影响）；
+- 恢复：`psql -v ON_ERROR_STOP=1` 重放备份；
+- 核对：`RESULT: PASS —— 备份前/恢复后行数一致（14 张业务表，共 6 行）`，exit 0。
+- 反向用例：对没有业务表的库执行 → `::error::public 无业务表（迁移未执行？）`，**exit 1**（守卫有效，不会把空备份当通过）。
+
+发布机上要跑的仍是**真实数据**的破坏性口径，只在低峰、独立实例执行：
+
+```bash
+bash backend/scripts/backup/backup_restore_drill.sh "postgresql://postgres:***@localhost:5432/geodata"
+```
+
+**11.3 备份演练（存储三档）— 新增 compose 命名卷取流模式**
+
+W10 把三档换成本地磁盘后，`storage_hot/warm/cold` 是 **compose 命名卷**，宿主目录不可直接 tar。`scripts/backup_drill.sh` 因此加了 `STORAGE_MODE`：
+
+| 模式 | 取数方式 | 本次验证 |
+| --- | --- | --- |
+| `compose` | `docker compose exec -T api tar -czf - -C /data <档>` 直接从运行中的 api 容器取流 | 用 docker 桩验证脚本分支：三档取流 → 清单 → 解包校验全绿（**桩口径**，真机需再跑一次） |
+| `dir` | 直接 tar 宿主目录（开发/CI 的 `./var/storage*`） | 真实执行：三档 tar → `MANIFEST.sha256` → `sha256sum --check` 全 OK → 解包后 9 个文件 → `[5/5] 演练通过`，exit 0 |
+| `auto`（默认） | 有运行中的 api 容器走 compose，否则走 dir | — |
+
+本轮复跑还修掉两个脚本缺陷（都会让演练结论失真，属真实 bug 而非环境问题）：
+
+1. **相对 `BACKUP_DIR` 下 `cd` 到隔离目录后清单路径失效**：`sha256sum --check
+   "${DRILL_ROOT}/MANIFEST.sha256"` 里的相对路径在 `cd` 之后指向错位置，实测报
+   `FAIL: 恢复校验不一致——备份不可用，exit 4`（假故障）。现开工即把 `DRILL_ROOT`
+   归一为绝对路径。
+2. **缺失存储档被静默跳过仍报「通过」**：原逻辑对不存在的档只打印一句「跳过」，
+   温/冷档没备上也能拿到 exit 0。现默认 **exit 6**，只有显式
+   `ALLOW_MISSING_TIERS=1` 才允许跳过，且 `DRILL-REPORT.txt` 里列出未备份档位。
+
+负向对照（缺温档）：默认 → `EXIT=6`；`ALLOW_MISSING_TIERS=1` → exit 0 且报告
+`未备份档位: nope`。这两条已实测。
+
+发布机上的推荐用法（库 + 三档一次跑完，注意库那部分仍是破坏性口径，见 11.2）：
+
+```bash
+bash scripts/backup_drill.sh                                  # auto：compose 取流三档 + pg_dump
+SKIP_PG=1 bash scripts/backup_drill.sh                        # 只演练存储层
+STORAGE_MODE=dir STORAGE_DIR=./var/storage bash scripts/backup_drill.sh   # 开发/CI
+```
+
+产物：`var/backup-drill/<run-id>/{geodata.sql.gz,storage_*.tar.gz,MANIFEST.sha256,DRILL-REPORT.txt}`。
+
+**11.4 压测（沙箱口径，不能当发布机容量结论）**
+
+真实 API 实例（SQLite + 本地磁盘 4 MiB blob，目录为空）：
+
+| 阶段 | 参数 | 结果 |
+| --- | --- | --- |
+| 检索 | 200 请求 / 并发 8 | `p50=7.43ms p95=21.74ms p99=37.38ms errors=0` → `RESULT: PASS`（目标 P95 < 1000ms） |
+| 下载 | 16 线程 / 10s / 4 MiB 对象 | `successes=849 errors=0 max_concurrent=16 throughput=356.1MB/s` → `RESULT: PASS`（目标并发 ≥ 10） |
+
+口径限制（写进结论前必须带上）：检索走的是**空目录**（没有 pgSTAC 空间索引），下载走的是**同机本地磁盘**，两者都不代表生产（pgSTAC + 真实对象存储 + 发布机网络）。发布机复跑：
+
+```bash
+python3 backend/scripts/loadtest.py --base-url http://localhost:8010 \
+    --search-requests 200 --search-concurrency 8 --json-out var/loadtest-search.json
+python3 backend/scripts/loadtest.py --base-url http://localhost:8010 \
+    --api-key <gk_...> --dataset-id 1 --download-workers 16 --download-seconds 10 \
+    --json-out var/loadtest-download.json
+```
+
+**11.5 仍未在真机验证（不要当成已验证）**
+
+- 有真实采集数据后的 STAC 资产下载（`--require-items` 那一步）；
+- 发布机上的破坏性库演练（本次只在一次性空库上跑通流程）；
+- 真实命名卷上的 compose 取流（本次只有 docker 桩）；
+- 发布机网络/对象存储下的压测数字；
+- pg_dump 与 tar 产物的异机存档、crontab 装机与日志轮转。
+
+**代码基线**：后端 `391 passed / 6 skipped`（新增 1 个一致性守卫用例）。

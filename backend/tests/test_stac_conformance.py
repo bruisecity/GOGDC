@@ -54,6 +54,19 @@ def test_landing_conformance_declares_item_search():
     assert "https://api.stacspec.org/v1.1.0/item-search" in conforms
 
 
+def test_landing_conformance_declares_v1_0_for_pystac_client():
+    """pystac-client 0.8.6/0.9.0 的 ITEM_SEARCH 正则只匹配 v1.0.x 的一致性 URI。
+
+    缺 v1.0.0 时 `Client.open(...).search()` 直接抛
+    `DoesNotConformTo("ITEM_SEARCH", "There is no fallback option available for search.")`
+    —— W9 首跑用 pystac-client 做外部检索演练时实测暴露。
+    """
+    body = client_get("/stac/v1").json()
+    conforms = set(body["conformsTo"])
+    for conformance_class in ("core", "collections", "item-search", "ogcapi-features"):
+        assert f"https://api.stacspec.org/v1.0.0/{conformance_class}" in conforms
+
+
 def test_public_base_url_overrides_links(monkeypatch):
     monkeypatch.setattr(settings, "public_base_url", "https://geo.example.com")
     body = client_get("/stac/v1").json()

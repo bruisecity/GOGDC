@@ -17,8 +17,10 @@
 - **W10 存储架构调整（2026-12-11）：MinIO 技术栈判定为不可沿用**。不再换社区分支续命，`docker-compose.yml` 移除对象存储服务（6 个服务：db / redis / api / worker / beat / portal），dev / 联调改为**本地磁盘三档目录 + 配置文件映射**：`backend/config/storage.yaml`（version 1）声明 `route`、三档逻辑桶名、`local.root` 与 `local.dirs`（值可相对拼 root、也可绝对路径单独挂盘），关到 `storage_hot` / `storage_warm` / `storage_cold` 三个命名卷。优先级为环境变量（凭据 / 临时覆盖）> 文件 > 内置默认。生效映射与三档可写性统一由 `python -m app.tools.storage_check`（`--ensure` / `--probe`）打印与自检，`deploy/deploy.sh bootstrap` 与 `deploy/healthcheck.sh` 共用同一入口；生产仍走 `object` 路线接 Ceph RGW（凭据只写环境变量名，不落配置文件）。**发布机侧下一轮实测待补**（S2 之后的真机行为本地无法验证）。
 - **第三轮首跑（2026-12-11）：S0–S4 全绿，卡在 S5**。S0–S4 实测通过：S0 静态/运行时自检、S1 五镜像本地已有、S2 db+redis 就绪、S3 迁移 exit 0（16 张业务表）、S4 三档落点 `storage_check` 写读删全 ok、`storage.yaml 含三档映射声明` PASS；S5 `docker compose up -d api worker beat portal` 失败于 `Bind for 0.0.0.0:8000 failed: port is already allocated`（宿主机端口冲突，非代码）。处置：`API_PORT` / `PORTAL_PORT` 参数化（容器内部端口不变），首跑脚本 S0 新增端口前置检查——被非本项目容器占用即 FAIL 并给出 `API_PORT=8010 PORTAL_PORT=4183` 重跑命令，占用者是本项目旧容器只 WARN；巡检与 deploy.sh 探活地址跟随该端口。`PASS 32 / WARN 4 / SKIP 2 / FAIL 1`。
 - **端口冲突的最终处置（2026-12-11，发布机实测 Portainer EE 占用 8000）**：默认宿主端口改为**api 8010 / portal 4183**（`docker-compose.yml` 里 `${API_PORT:-8010}:8000` / `${PORTAL_PORT:-4183}:80`，容器内部端口与 nginx 反代目标 `api:8000` 不变）；`PUBLIC_BASE_URL`、`deploy.sh`/`healthcheck.sh` 探活地址、`env.prod.example`、手册与 README 的内外端口口径已同步。**S5 之后仍未实测**（等下一轮真机）。
-- **W9 首跑已通过（2026-12-11，第 5 轮）**：`deploy/healthcheck.sh` → `巡检结果: 11/11 项通过，0 项故障` / `RESULT: PASS`（当时 11 项口径）；六容器全 running，宿主端口 api=8010 / portal=4183；三档存储映射实测 `route=file`、`热/温/冷 → /data/{hot,warm,cold}`，`storage_check` 写读删 `RESULT: PASS`。四轮卡点与回填证据已整理进手册新增的第 10 节「首跑记录」（构建超时 → MinIO 不可沿用 → 8000 端口被 Portainer 占 → worker/beat 缺 `packaging`）。第 6 轮暴露 S8 门户反代 502（nginx 缓存 api 旧 IP，api 重建换 IP 触发）→ `frontend/nginx.conf` 改 `resolver 127.0.0.11 valid=10s` + 变量式 `proxy_pass`（实测路径/查询串原样透传），巡检升到 12 项并新增 `portal 反代 /api` 探活。尚未实测：crontab 装机与日志轮转、`pg_dump` 异机留存、pystac-client 外部检索、备份演练 / 压测、Ceph RGW 生产接入。
-- 测试基线：后端 **390 passed / 6 skipped**（W9 起新增存储配置与落点自检用例）；前端单测 + vite build 通过。
+- **W9 首跑已通过（2026-12-11，第 5 轮）**：`deploy/healthcheck.sh` → `巡检结果: 11/11 项通过，0 项故障` / `RESULT: PASS`（当时 11 项口径）；六容器全 running，宿主端口 api=8010 / portal=4183；三档存储映射实测 `route=file`、`热/温/冷 → /data/{hot,warm,cold}`，`storage_check` 写读删 `RESULT: PASS`。四轮卡点与回填证据已整理进手册新增的第 10 节「首跑记录」（构建超时 → MinIO 不可沿用 → 8000 端口被 Portainer 占 → worker/beat 缺 `packaging`）。第 6 轮暴露 S8 门户反代 502（nginx 缓存 api 旧 IP，api 重建换 IP 触发）→ `frontend/nginx.conf` 改 `resolver 127.0.0.11 valid=10s` + 变量式 `proxy_pass`（实测路径/查询串原样透传），巡检升到 12 项并新增 `portal 反代 /api` 探活。当轮未测项（crontab、`pg_dump` 异机、pystac-client 外部检索、备份/压测）已在下一轮补齐，见下条。
+- **STAC 外部检索 + 备份/压测演练已执行（2026-12-11，沙箱内可复现环境）**：`backend/scripts/stac_external_search.py`（新增，pystac-client 四段式探活）跑到本服务 `PASS(空目录) exit 5`、跑到公开 Earth Search `PASS exit 0 / 3 items`；过程中发现并修复真实互操作缺陷——`/stac/v1` 只声明 1.1.0 一致性 URI，而 pystac-client 0.8.6 / 0.9.0 的 `ITEM_SEARCH` 正则只匹配 `v1.0.*`，任何 `Client.search()` 都抛 `DoesNotConformTo`，已双声明 v1.0.0 并加回归用例。备份：`scripts/backup_drill.sh` 支持 `STORAGE_MODE=compose|dir`（W10 命名卷经 `docker compose exec -T api tar` 流式取档），`dir` 模式真目录 PASS、`compose` 模式桩验证 PASS；`backend/scripts/backup/backup_restore_drill.sh` 在真实 PostgreSQL 16.2 上 PASS（14 张业务表 / 6 行 / 27258 字节 dump / DDL 14·14 复原）并做负向对照 exit 1。压测：检索 `200 请求 / 并发 8` → `p50 7.43 / p95 21.74 / p99 37.38 ms`、0 错误；下载 `16 worker / 10s / 4 MiB` → `849 次成功 / 356.1 MB/s`、0 错误。复跑中还修了 `scripts/backup_drill.sh` 两处会导致结论失真的缺陷（相对 `BACKUP_DIR` 下清单路径失效误报「备份不可用」；缺失存储档被静默跳过仍报通过，现默认 exit 6 需 `ALLOW_MISSING_TIERS=1` 显式放行），并补 3 条脚本回归用例。完整数字与口径限制见 `docs/W9-DEPLOY-RUNBOOK.md` §11。
+- 尚未实测：crontab 装机与日志轮转、`pg_dump` 与 tar 产物异机留存、真实命名卷上的 compose 取流、发布机网络/对象存储下的压测数字、有真实采集数据后的 STAC 资产下载（`--require-items`）、真实 `pgSTAC_DSN` 下的破坏性库演练、Ceph RGW 生产接入。
+- 测试基线：后端 **394 passed / 6 skipped**（390 基线 + 1 条 pystac-client 一致性回归 + 3 条备份演练脚本回归）；前端单测 + vite build 通过。
 - 仓库无未推送改动；`.gitignore` 已覆盖 `backend/var/`、`frontend/dist/` 运行产物。
 
 ## 三、已完成内容（按周）
@@ -92,8 +94,13 @@ docker compose up -d db redis && cd backend && DATABASE_URL=postgresql+psycopg:/
 bash deploy/deploy.sh                                      # 全流程一键部署（详见 deploy/README.md）
 bash deploy/healthcheck.sh                                 # 手动巡检；每日调度见 deploy/healthcheck.crontab
 # 发布当天按 docs/W9-DEPLOY-RUNBOOK.md 执行：检查表 → 分步判据 → /readyz 验收 → 故障处置 / 回滚
-bash backend/scripts/backup/backup_restore_drill.sh "postgresql://postgres:geodata@localhost:5432/geodata"   # 备份恢复演练
+bash backend/scripts/backup/backup_restore_drill.sh "postgresql://postgres:geodata@localhost:5432/geodata"   # 破坏性库演练（业务表 DROP → 恢复 → 行数比对）
+bash scripts/backup_drill.sh                                # 备份演练：业务库 dump + 三档存储（STORAGE_MODE=compose|dir）
+python3 -m pip install "pystac-client>=0.8,<0.9"
+python3 backend/scripts/stac_external_search.py --stac-url http://localhost:8010/stac/v1   # 外部生态检索（exit 0 通过 / 5 空目录）
 ```
+
+- 备份演练细节与退出码见 `docs/W5-STORAGE-LIFECYCLE.md` §备份演练预案；本轮实测数字见 `docs/W9-DEPLOY-RUNBOOK.md` §11。
 
 - schema 一律经 Alembic 迁移落库，**禁止 psql 手工灌 DDL**（search_path 已三层锁定，手工 DDL 是唯一可能再走样的入口）。
 - 压测：`backend/scripts/dev_seed.py` + `dev_server.py` + `loadtest.py`（口径与限制见 `docs/W7-CONSOLE-PERF-BACKUP.md`）。

@@ -27,10 +27,20 @@ from .deps import CatalogClientDep
 router = APIRouter(prefix="/stac/v1", tags=["stac"])
 
 CONFORMANCE = [
+    # 服务端实际口径：STAC API 1.1.0 能力声明
     "https://api.stacspec.org/v1.1.0/core",
     "https://api.stacspec.org/v1.1.0/collections",
     "https://api.stacspec.org/v1.1.0/item-search",
     "https://api.stacspec.org/v1.1.0-rc1/ogcapi-features",
+    # 兼容声明：pystac-client（0.8.6 / 0.9.0，eodag 的底层依赖）的 ITEM_SEARCH 正则
+    # 只匹配 `https://api.stacspec.org/v1.0.*`，落地页只写 1.1.0 时
+    # Client.search() 直接抛 DoesNotConformTo("ITEM_SEARCH")。
+    # 三档能力（core / collections / item-search）在本服务上 1.0.0 与 1.1.0 响应结构
+    # 兼容（type/features/links、Collection 字段一致），故双声明。
+    "https://api.stacspec.org/v1.0.0/core",
+    "https://api.stacspec.org/v1.0.0/collections",
+    "https://api.stacspec.org/v1.0.0/item-search",
+    "https://api.stacspec.org/v1.0.0/ogcapi-features",
 ]
 
 

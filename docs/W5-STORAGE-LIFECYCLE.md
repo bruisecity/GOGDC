@@ -74,10 +74,18 @@ python3 scripts/loadtest_api.py --base-url http://localhost:8000 \
 
 **步骤**（`scripts/backup_drill.sh`，退出码非 0 即演练失败）：
 1. `pg_dump` 业务库 → `geodata.sql.gz`（`PG_DSN` 可配，`SKIP_PG=1` 跳过）；
-2. 三档存储目录 tar.gz（`STORAGE_DIR` / `STORAGE_DIR_WARM` 同口径环境变量）；
+2. 三档存储 tar.gz。**W10 起三档是 compose 命名卷** `storage_hot/warm/cold`
+   （宿主路径不可见），脚本因此有 `STORAGE_MODE`：
+   - `compose`（默认 auto 探测到 `api` 在跑就选它）：`docker compose exec -T api
+     tar -czf - -C /data <tier>` 流式取档，不经宿主目录；
+   - `dir`：旧口径，直接 tar `STORAGE_DIR` / `WARM_DIR` / `COLD_DIR`；
+   - 任一档缺失默认 **exit 6**（备份覆盖不全不得报通过）；dev 只跑热档时显式
+     `ALLOW_MISSING_TIERS=1`，报告会列出未备份档位；
 3. 生成 SHA256 清单 `MANIFEST.sha256`；
-4. 隔离目录「从备份介质读回」逐文件校验 + tar 解包恢复验证；
-5. 落 `DRILL-REPORT.txt`（时间 / 库 / 目录 / 结果）。
+4. 隔离目录「从备份介质读回」逐文件校验 + tar 完整性（`tar -tzf`）+ 解包恢复验证；
+5. 落 `DRILL-REPORT.txt`（时间 / 库 / 目录 / 存储模式 / 未备份档位 / 结果）。
+
+**退出码**：0 通过 / 2 `pg_dump` 失败 / 3 清单生成失败 / 4 校验或 tar 损坏 / 6 存储档缺失。
 
 **失败处置**：步骤 4 校验不一致 → 备份不可用 → 立即停对应写入（operator
 在存储控制台暂停采集落盘）→ 上报管理员 → 重做备份并复练；演练产物保留
@@ -100,6 +108,13 @@ python3 scripts/loadtest_api.py --base-url http://localhost:8000 \
   p95 3.9ms / p99 5.1ms，0 错误，JSON 报告落盘。
 - `scripts/backup_drill.sh` 合成三档目录实测：清单校验 OK、tar 恢复 5 文件、
   演练报告落盘，退出码 0。
+- **W9/W10 复练（2026-12-11）**：`dir` 模式三档真目录 → 3 个 tar 包 + 清单校验 +
+  9 文件恢复，退出码 0；同时补两个脚本缺陷——① 相对 `BACKUP_DIR` 下 `cd` 到隔离
+  目录后清单路径失效，误报「备份不可用」（现归一为绝对路径）；② 缺失存储档被
+  静默跳过仍报通过（现默认 exit 6，`ALLOW_MISSING_TIERS=1` 才允许跳过并在报告
+  列明）。负向对照 exit 6 实测。`compose` 模式改由 `docker compose exec -T api
+  tar -czf -` 取流，本地无 docker 时用桩（`tools/w9stub/docker`）验证参数链与
+  产物完整性通过，**真实命名卷仍待发布机复跑**（见 `docs/W9-DEPLOY-RUNBOOK.md` §11.3）。
 - CI：backend job（159 例）+ frontend job（6 例 + build）+ migrate-smoke
   （pgSTAC 真库契约，本轮无 schema 变更，门禁原样通过）。
 - **告警送达补齐轮**：告警服务单测 7 例（首试成功不退避 / 重试后成功
