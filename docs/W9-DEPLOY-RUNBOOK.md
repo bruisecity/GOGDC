@@ -9,7 +9,7 @@
 `backend/app/core/storage_config.py`、`backend/app/core/probes.py`、`backend/app/tools/storage_check.py`、
 `backend/app/services/sources/registry.py`、`backend/config/sources.yaml`、`frontend/nginx.conf`。
 
-版本口径：本手册对应 **W10 存储架构调整后的代码基线**（后端 385 passed / 6 skipped）。W10 的变更只有一处结构性改动：**栈内不再跑 MinIO 容器，热/温/冷三档落点改由 `backend/config/storage.yaml` 映射到本地磁盘目录（生产对象存储仍走 object 路线接 Ceph RGW）**。发布不同基线时，第 4 节「本次发布增量」需按当次 diff 重写。
+版本口径：本手册对应 **W10 存储架构调整后的代码基线**（后端 390 passed / 6 skipped）。W10 的变更只有一处结构性改动：**栈内不再跑 MinIO 容器，热/温/冷三档落点改由 `backend/config/storage.yaml` 映射到本地磁盘目录（生产对象存储仍走 object 路线接 Ceph RGW）**。发布不同基线时，第 4 节「本次发布增量」需按当次 diff 重写。
 
 ---
 
@@ -38,7 +38,7 @@
 
 ## 1. 发布前检查表（T-1 天，全绿才进发布窗口）
 
-- **代码基线**：远端 `main` 提交与待发布版本一致；CI 三 job（backend / frontend / migrate-smoke）全绿。本地等价门禁 `bash scripts/ci-local.sh`，判据：后端 `pytest tests -q` 不低于 385 passed（6 skipped 为需真机 S3 的联调用例）、前端 `npm test` 与 `npm run build` 通过、退出码 0。
+- **代码基线**：远端 `main` 提交与待发布版本一致；CI 三 job（backend / frontend / migrate-smoke）全绿。本地等价门禁 `bash scripts/ci-local.sh`，判据：后端 `pytest tests -q` 不低于 390 passed（6 skipped 为需真机 S3 的联调用例）、前端 `npm test` 与 `npm run build` 通过、退出码 0。
 - **镜像可构建**：`docker compose build` 成功；记录本次四个镜像的 tag（回滚时按 tag 回退）。
 - **镜像可得**：发布机能访问 `docker.io` 与 `ghcr.io`（或已配 registry 加速镜像 / 本机已缓存所需镜像）。判据：首跑脚本 S1 会在 build 之前逐个 `docker image inspect` / `docker pull` 并打印结论；`docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata` 基本都是这一条没过。
 - **pgstac tag 已锁版本**：compose 当前为 `latest`，生产必须换成已评审的具体小版本，且该 tag 与本次迁移兼容。 **状态（2026-12-10）：经确认暂保持 `latest`，等版本评审后再锁；生产发布前本条必须转绿，`PROD=1` 跑 `deploy/w9-first-run.sh` 会在此阻断。**
@@ -202,7 +202,7 @@ bash deploy/diag.sh worker beat  # 指定服务
 | **`Bind for 0.0.0.0:<宿主端口> failed: port is already allocated`**（S5 起应用即失败） | `docker ps --filter publish=<宿主端口>` 看占用者是不是本项目容器 | 非本项目占用（如 Portainer EE 占 8000、9000、9443）→ 换端口重跑：`API_PORT=8020 PORTAL_PORT=4193 bash deploy/w9-first-run.sh`（容器内部端口不变）；本项目旧容器占用 → `docker compose down` 后重跑即可（S5 本会重建） |
 | `docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata for docker.io` | 发布机出网与 DNS：`getent hosts registry-1.docker.io`、`curl -I https://registry-1.docker.io/v2/`、`docker pull nginx:alpine` 单发试 | 三类处置按序试：① `/etc/docker/daemon.json` 配 `registry-mirrors` 后 `systemctl reload docker`；② 在可出网主机 `docker pull` 后 `docker save`/`load` 或 `docker tag` 到原名；③ 给 dockerd 配代理。修好先用首跑脚本的 S1 预取段验证，再跑 build |
 | **对象存储镜像拉取失败**（`manifest unknown` / `not found` / `denied`） | 栈内已无对象存储容器（W10），出现这张镜像只可能是 override 文件把旧 compose 又加了回来 | 删掉 override 里的 `minio` 服务：存储走 `storage.yaml` 的 file 路线或 object 路线接 Ceph RGW，不需要容器 |
-| **`容器运行态:worker` / `容器运行态:beat` FAIL**（api、portal 却是 ok） | `docker compose logs --tail=40 worker beat` 看首行；`docker compose ps --all --format '{{.Service}}={{.State}}={{.Status}}'` 看退出码 | 三类分别处置：① 首行 `ModuleNotFoundError` / `ImportError` → 镜像未重建或依赖缺失，`docker compose build worker beat` 后 up；② 首行 `ConnectionRefusedError` / `kombu` 连接报错 → broker 不通，查 `REDIS_URL` 与 `compose logs redis`；③ 首行 `celery: error` / 参数不识别 → command 拼错或镜像里 celery 版本不符，按 `app.worker.celery_app.celery_app` 入口修。巡检已自动打印未运行服务的最后 20 行日志，直接按首行对位 |
+| **`容器运行态:worker` / `容器运行态:beat` FAIL**（api、portal 却是 ok） | `docker compose logs --tail=40 worker beat` 看首行；`docker compose ps --all --format '{{.Service}}={{.State}}={{.Status}}'` 看退出码 | 三类分别处置：① 首行 `ModuleNotFoundError: No module named '<X>'` → **该包没在 `backend/requirements.txt` 里声明**（不是只 rebuild 就能修）：补声明 → `docker compose build worker beat` → `docker compose up -d worker beat`。已实测一例：`No module named 'packaging'`，来源是 `kombu/transport/redis.py` 运行时 `import packaging.version`，而 kombu 没把它列进 install_requires；api 走 uvicorn 不进这条链，所以 `/healthz` 一直 200——这类「api 正常、worker/beat 退出」的差异，正是 S5 运行态检查与巡检容器态检查要抓的；② 首行 `ConnectionRefusedError` / `kombu` 连接报错 → broker 不通，查 `REDIS_URL` 与 `compose logs redis`；③ 首行 `celery: error` / 参数不识别 → command 拼错或镜像里 celery 版本不符，按 `app.worker.celery_app.celery_app` 入口修。巡检已自动打印未运行服务的最后 20 行日志，直接按首行对位 |
 | 容器运行态 FAIL | `docker compose ps --all --format '{{.Service}}={{.State}}'` | 按退出码定位；OOM 则先看 worker 大批量采集内存 |
 | `/readyz` 503 | 读 `checks` 三项明细 | 按失败项分别处置：database → 连接串/账号/库；redis → broker；storage → file 路线查卷挂载与目录可写，object 路线查 RGW endpoint 与网络 |
 | `/readyz` 200 但 `pgstac=no` | 迁移是否跑过、pgstac schema 是否装载 | 跑 `alembic upgrade head`；确认 pgstac 镜像初始化完成（`information_schema.schemata` 里有 `pgstac`） |
