@@ -9,3 +9,7 @@ node_modules/
 backend/var/
 frontend/dist/
 var/
+.idea
+
+*.lock
+*/*.lock

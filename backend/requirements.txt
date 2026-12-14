@@ -18,3 +18,5 @@ redis>=5.2
 alembic>=1.13
 # W8 P1-3 引入：源注册表 backend/config/sources.yaml 的声明式解析
 pyyaml>=6.0
+
+pystac-client>=0.8,<0.9
