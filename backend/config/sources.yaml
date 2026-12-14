@@ -89,7 +89,7 @@ sources:
         url:
           path: references
           transform: url_template
-          args: {template: "https://www.gbif.org/occurrence/{id}"}
+          args: {template: "https://api.gbif.org/v1/occurrence/{id}"}
         format: {const: JSON}
         bbox:
           transform: bbox_from_lonlat
