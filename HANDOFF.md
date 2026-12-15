@@ -1,6 +1,6 @@
 # HANDOFF — GOGDC 项目交接说明
 
-> 更新时间：2026-12-10。面向后续接手的开发者 / agent：一页看懂当前状态、下一步、坑与卡点。
+> 更新时间：2026-12-15。面向后续接手的开发者 / agent：一页看懂当前状态、下一步、坑与卡点。
 > 排期与验收依据：课题技术设计文档（飞书云文档《Geodata（GOGDC）平台轻量技术设计框架与垂直切片排期》，课题内部文档，不在本仓库）；各周工程细节见 `docs/W1..W7` 文档。
 
 ## 一、项目一句话
@@ -20,6 +20,8 @@
 - **W9 首跑已通过（2026-12-11，第 5 轮）**：`deploy/healthcheck.sh` → `巡检结果: 11/11 项通过，0 项故障` / `RESULT: PASS`（当时 11 项口径）；六容器全 running，宿主端口 api=8010 / portal=4183；三档存储映射实测 `route=file`、`热/温/冷 → /data/{hot,warm,cold}`，`storage_check` 写读删 `RESULT: PASS`。四轮卡点与回填证据已整理进手册新增的第 10 节「首跑记录」（构建超时 → MinIO 不可沿用 → 8000 端口被 Portainer 占 → worker/beat 缺 `packaging`）。第 6 轮暴露 S8 门户反代 502（nginx 缓存 api 旧 IP，api 重建换 IP 触发）→ `frontend/nginx.conf` 改 `resolver 127.0.0.11 valid=10s` + 变量式 `proxy_pass`（实测路径/查询串原样透传），巡检升到 12 项并新增 `portal 反代 /api` 探活。当轮未测项（crontab、`pg_dump` 异机、pystac-client 外部检索、备份/压测）已在下一轮补齐，见下条。
 - **STAC 外部检索 + 备份/压测演练已执行（2026-12-11，沙箱内可复现环境）**：`backend/scripts/stac_external_search.py`（新增，pystac-client 四段式探活）跑到本服务 `PASS(空目录) exit 5`、跑到公开 Earth Search `PASS exit 0 / 3 items`；过程中发现并修复真实互操作缺陷——`/stac/v1` 只声明 1.1.0 一致性 URI，而 pystac-client 0.8.6 / 0.9.0 的 `ITEM_SEARCH` 正则只匹配 `v1.0.*`，任何 `Client.search()` 都抛 `DoesNotConformTo`，已双声明 v1.0.0 并加回归用例。备份：`scripts/backup_drill.sh` 支持 `STORAGE_MODE=compose|dir`（W10 命名卷经 `docker compose exec -T api tar` 流式取档），`dir` 模式真目录 PASS、`compose` 模式桩验证 PASS；`backend/scripts/backup/backup_restore_drill.sh` 在真实 PostgreSQL 16.2 上 PASS（14 张业务表 / 6 行 / 27258 字节 dump / DDL 14·14 复原）并做负向对照 exit 1。压测：检索 `200 请求 / 并发 8` → `p50 7.43 / p95 21.74 / p99 37.38 ms`、0 错误；下载 `16 worker / 10s / 4 MiB` → `849 次成功 / 356.1 MB/s`、0 错误。复跑中还修了 `scripts/backup_drill.sh` 两处会导致结论失真的缺陷（相对 `BACKUP_DIR` 下清单路径失效误报「备份不可用」；缺失存储档被静默跳过仍报通过，现默认 exit 6 需 `ALLOW_MISSING_TIERS=1` 显式放行），并补 3 条脚本回归用例。完整数字与口径限制见 `docs/W9-DEPLOY-RUNBOOK.md` §11。
 - 尚未实测：crontab 装机与日志轮转、`pg_dump` 与 tar 产物异机留存、真实命名卷上的 compose 取流、发布机网络/对象存储下的压测数字、有真实采集数据后的 STAC 资产下载（`--require-items`）、真实 `pgSTAC_DSN` 下的破坏性库演练、Ceph RGW 生产接入。
+- **STAC 外部检索门禁在真机推进到数据层（2026-12-14 / 15）**：首跑 `/stac/v1` 只声明 `v1.1.0` 一致性 URI，pystac-client 0.8.x 在 `Client.search()` 之前就抛 `DoesNotConformTo: ITEM_SEARCH`（前置还有 `COLLECTIONS, FEATURES` 不符合、退化为 pystac 爬），drill 在 `[2/4]` 之后直接 `[FAIL] 检索失败`、`EXIT=1`。把 `v1.0.0` 双声明合入 `main`、重建 api 后真机复跑：`[2/4]` 打开成功、`[3/4]` 返回 `type=FeatureCollection`、178ms——**客户端互操作层已在真机收敛**，阻断点转为数据侧：`collections=0` / 条目=0，`--require-items` 报 `FAIL —— --require-items 但目录为空`（exit 1，`FAIL_EMPTY`）。四段原文 + `echo $?` 尚待回贴归档；`--require-items` 的资产实际下载（HTTP 2xx）**仍未取得真机证据**。
+
 - 测试基线：后端 **394 passed / 6 skipped**（390 基线 + 1 条 pystac-client 一致性回归 + 3 条备份演练脚本回归）；前端单测 + vite build 通过。
 - 仓库无未推送改动；`.gitignore` 已覆盖 `backend/var/`、`frontend/dist/` 运行产物。
 
@@ -74,6 +76,17 @@
 5. **bash `set -u` 空数组**：`"${arr[@]:-}"` 会产生一个空字符串参数；用 `${arr[@]+"${arr[@]}"}`。另一坑：`${var:-"a b c"}` 的引号被保留不分词，需先赋值再无引号展开。
 6. **后台进程**：沙箱内 nohup 后台进程会阻塞命令直到超时，须用「启动→探活→测→杀」一次性脚本模式；`pkill -f <脚本名>` 会匹配到自身 shell 命令行误杀会话。
 7. **中文文件写坏**：某些文件写入工具会损坏 UTF-8 中文，写仓库文件统一用 `python3 + io.open(..., encoding="utf-8")`。
+
+8. **pystac-client 的一致性匹配只认 `v1.0.x`，而且 drill 的 `[1/4]` 不能当修复判据（2026-12-14 真机复现）**：`/stac/v1` 只声明 `v1.1.0` 时，`Client.search()` 在发请求之前就抛 `DoesNotConformTo: ITEM_SEARCH`（`COLLECTIONS/FEATURES` 先不符合并退化为 pystac 爬）。修法是 `backend/app/routes/stac.py` 的 CONFORMANCE 双声明 `v1.0.0` 四项 + 重建 api 镜像（不是改 drill 脚本）。**别拿 `[1/4]` 打印的 `item-search=...` 判断修没修好**——脚本返回的是第一个匹配项，v1.1.0 排在前，修好了照样打印 v1.1.0；唯一判据是客户端是否真的 `search` 成功。
+9. **`--require-items` 下空目录 exit 1，不是 5**：`stac_external_search.py` 里「空目录 + `--require-items`」走 `FAIL_EMPTY` 返回 1（docstring 写「加 --require-items 则升级为 1」）。判别器是 stdout 那行 `RESULT: FAIL —— --require-items 但目录为空`；只看到 exit 1 就当断言失败会走错方向。
+10. **exit 0 可能是「资产一次都没探测」的假通过**：条目里没有 http(s) 资产时 `[4/4]` 只打印「条目无 http(s) 资产，下载验证未执行」，`probed=0` 不追加失败 → `RESULT: PASS` / exit 0。两种成因：源给的是 `s3://` 或相对路径；或编目发布时 `PUBLIC_BASE_URL` 没配，asset href 变成 `/api/v1/datasets/N/download`。**放行判据必须是 `[4/4]` 出现 `-> HTTP 2xx (HEAD|GET) OK` 且失败数 0**。
+11. **drill 默认 bbox 是 `-10,-10,10,10`（几内亚湾 20°×20°）**：目录里有数据但条目不在框内时 `[3/4]` 条目=0，看起来像「目录空」。真机复跑一律带 `--bbox -180,-90,180,90`。
+12. **`POST /api/console/harvest-tasks/dispatch/run` 不落盘（源码核对，2026-12-14）**：`run_dispatch_round` 只调 `apply_harvest_outcome` 推进 `harvest_task` 状态机 + 写审计；拉到的条目挂在 `DispatchResult.fetched_by_task`，而 worker 的 `harvest.dispatch_round` 与 API 路由两个调用方都没消费它。**落盘只发生在 `harvest.run_source` → `run_collect_pipeline`（ingest + 检测）**。表现是「dispatch 报 succeeded、items=10，`select count(*) from dataset` 仍是 0」。
+13. **Postgres 侧没有业务种子，`dev_seed.py` 不能用于真机**：`backend/sql/` 只有 000/001/002 三支，`role` / `dataset_category` / `data_source` / `node` 都没有 INSERT（001 内两处 TODO 写着「评审后补种子数据」）；`scripts/dev_seed.py` 强制把 `DATABASE_URL` 指到 SQLite 并删库，只服务压测口径。真机目前要手工插（`ON CONFLICT ... DO NOTHING`），**建议下一支 Alembic 修订把这份种子固化**，别再靠 psql 手工灌。
+14. **落不落盘由 `DEFAULT_CATEGORY_CODE` 在字典里有没有那一行决定**：`dataset_category` 缺 `elevation`（默认值）时 worker 打印「dataset_category 未配置，跳过落盘」、`ingested=0`——采集「成功」、日志无 error，最容易被误读成「源没有数据」。新环境先查这张表。
+15. **STAC 有条目 ≠ 采集完成：编目发布是人工闸门**：dataset 落盘、检测通过后才进编目批次（`POST /api/console/catalog-batches` → `PATCH` 草稿→字段校验→预览→发布），发布时才 `upsert_collection/upsert_items` 写 pgSTAC。`PGSTAC_DSN` 为空时发布直接 422「pgSTAC 编目未启用」；某条 dataset 缺 `storage_key` / `format` / `bbox` 也 422。所以「采了 10 条、`/search` 还是 0 条」先查批次状态，不要先怀疑 STAC。
+16. **X-API-Key 与口令散列的两个实操坑**：① `/api/auth/login` 每次调用都覆盖 `api_key_hash` —— **旧 key 立即失效**，脚本里用一次 login 的结果存变量，别多处登录；② `hash_password` 输出 `pbkdf2$60000$<salt32>$<digest64>`（固定 110 字符，`verify_password` 严格 `split("$")` 四段），把它塞进 `psql -c "..."` 的双引号里会被 shell 当 `$60000` → `$6` 展开成 `0000`，必须用 `-v h=... -c "... :'h' ..."`。口令规则只有长度：注册 8–128、登录 1–128，无复杂度要求。
+17. **三档存储落在哪不影响门禁，但 api 与 worker 必须同一份**：命名卷（`storage_hot/warm/cold`）已够用；落盘在 worker、下载在 api，不同落点表现为资产 404。自检：worker 写 `/data/hot/_p` 后 api 读得到。改 `backend/config/storage.yaml` 只需 `docker compose restart api worker`（只读挂载）；改 compose 的 `volumes` 必须 `docker compose up -d --force-recreate api worker`——`restart` 不重新解析卷。`beat` 本来就不挂存储（正常）；宿主上直接跑 `storage_check` 得到的是 `./var/storage/*`（没带 `STORAGE_ROOT`），不是容器内落点。
 
 ## 六、当前卡点与未决问题
 
