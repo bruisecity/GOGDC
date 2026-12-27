@@ -15,6 +15,17 @@ def test_healthz():
     assert body["status"] == "ok"
 
 
+def test_api_healthz_alias_for_portal_proxy():
+    """deploy/healthcheck.sh「portal 反代 /api」探的是 /api/healthz，必须与 /healthz 同口径。
+
+    nginx 不剥 `/api` 前缀（真机日志路径原样到达 api），所以 api 侧必须有同名路由；
+    哪天有人删了这条别名，巡检会退回 11/12，这里先挡住。
+    """
+    r = client.get("/api/healthz")
+    assert r.status_code == 200
+    assert r.json() == client.get("/healthz").json()
+
+
 def test_hello():
     r = client.get("/hello")
     assert r.status_code == 200

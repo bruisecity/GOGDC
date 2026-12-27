@@ -50,6 +50,16 @@ def healthz() -> dict:
     return {"status": "ok", "app": settings.app_name, "env": settings.env}
 
 
+@app.get("/api/healthz")
+def api_healthz() -> dict:
+    """门户反代探活别名：nginx 不剥 `/api` 前缀，探活请求原样落到 api，故此处必须真实存在。
+
+    与 /healthz 同口径（只证明进程在线，不触碰 DB/Redis/存储）；
+    给 deploy/healthcheck.sh 的「portal 反代 /api」一项一个匿名 2xx 目标。
+    """
+    return healthz()
+
+
 @app.get("/readyz")
 def readyz():
     """就绪探测：DB(SELECT 1 + pgstac)/Redis(PING)/存储(端点可达) 逐项真实探测。
