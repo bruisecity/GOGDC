@@ -15,7 +15,7 @@ EXPECT_DB="${2:?用法: backup_drill_preflight.sh <postgresql:// DSN> <期望库
 for c in psql pg_dump; do
   if ! command -v "$c" >/dev/null 2>&1; then
     echo "::error::$c 不在 PATH —— 演练脚本无法执行（会以 exit 127 中止），先修运行环境"
-    echo "  装与服务端同大版本的客户端（Debian/Ubuntu 例）：apt-get install -y postgresql-client-16"
+    echo "  装与服务端同大版本的客户端（Debian/Ubuntu 例）：apt-get install -y postgresql-client-17"
     echo "  或直接在数据库容器里跑："
     echo "    docker compose cp backend/scripts/backup/backup_restore_drill.sh db:/tmp/drill.sh"
     echo "    docker compose exec -u postgres -T db bash /tmp/drill.sh 'postgresql:///geodata?host=/var/run/postgresql'"
@@ -28,15 +28,21 @@ echo "目标 DSN: $(mask "$DSN")"
 
 psql "$DSN" -tAc "SELECT 1" >/dev/null 2>&1 || { echo "::error::连不上目标库（psql 已就位，检查 DSN/网络/口令/权限）"; exit 2; }
 
-read -r DBNAME USERNAME HOSTV PORTV SERVERVER NOWV < <(
-  psql "$DSN" -tAc "SELECT current_database(), current_user, coalesce(host(inet_server_addr()),'unix-socket'),
-    inet_server_port(), current_setting('server_version'),
-    to_char(now(),'YYYY-MM-DD HH24:MI:SS OF')" | tr '|' ' '
-)
+q() { psql "$DSN" -tAc "$1"; }
+DBNAME=$(q "SELECT current_database()")
+USERNAME=$(q "SELECT current_user")
+HOSTV=$(q "SELECT coalesce(host(inet_server_addr()),'unix-socket')")
+PORTV=$(q "SELECT coalesce(inet_server_port()::text,'-')")
+SERVERVER=$(q "SELECT current_setting('server_version')")   # 可能形如 "17.12 (Debian 17.12-1.pgdg13+1)"，含空格
+SRV_MAJOR=$(q "SELECT split_part(current_setting('server_version'), ' ', 1)" | cut -d. -f1)
+NOWV=$(q "SELECT to_char(now(),'YYYY-MM-DD HH24:MI:SS OF')")
+
 echo "库名: $DBNAME"
 echo "实例: ${HOSTV:-unix-socket}:$PORTV   连接用户: $USERNAME   时间: $NOWV"
-echo "服务端版本: $SERVERVER"
-echo "本地 pg_dump: $(pg_dump --version | awk '{print $NF}')"
+echo "服务端版本: $SERVERVER（大版本 $SRV_MAJOR）"
+DUMPVER=$(pg_dump --version | awk '{print $NF}')
+DUMP_MAJOR="${DUMPVER%%.*}"
+echo "本地 pg_dump: $DUMPVER（大版本 $DUMP_MAJOR）"
 
 # 门 1：库名必须与期望一致，避免把生产当成演练库
 if [ "$DBNAME" != "$EXPECT_DB" ]; then
@@ -44,10 +50,8 @@ if [ "$DBNAME" != "$EXPECT_DB" ]; then
   exit 3
 fi
 # 门 2：pg_dump 与服务端大版本一致
-SRV_MAJOR="${SERVERVER%%.*}"
-DUMP_MAJOR=$(pg_dump --version | awk '{print $NF}' | cut -d. -f1)
 if [ "$SRV_MAJOR" != "$DUMP_MAJOR" ]; then
-  echo "::error::pg_dump($DUMP_MAJOR) 与服务端($SRV_MAJOR) 大版本不一致"
+  echo "::error::pg_dump 大版本 $DUMP_MAJOR 与服务端大版本 $SRV_MAJOR 不一致（客户端 $DUMPVER / 服务端 $SERVERVER）"
   exit 4
 fi
 
@@ -73,7 +77,8 @@ echo "业务总行数: $TOTAL"
 
 echo "--- 平台侧对象（演练不应触碰）"
 printf '  pgstac schema 内关系数: %s\n' "$(psql "$DSN" -tAc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='pgstac'")"
-printf '  public 扩展托管表: %s\n' "$(psql "$DSN" -tAc "SELECT string_agg(c.relname, ', ') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' AND EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid=c.oid AND d.deptype='e')")"
+EXT_TABLES=$(psql "$DSN" -tAc "SELECT string_agg(c.relname, ', ') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' AND EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid=c.oid AND d.deptype='e')")
+printf '  public 扩展托管表: %s\n' "${EXT_TABLES:-（无）}"
 printf '  public 内函数数（备份不含、仅删表时保留）: %s\n' "$(psql "$DSN" -tAc "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public'")"
 
 # 门 3：低峰——除本会话外无其他活跃连接、无长事务
@@ -115,4 +120,4 @@ fi
 
 echo
 echo "== 预检通过，可粘贴到评论的登记行 =="
-echo "库名=$DBNAME 实例=${HOSTV:-unix}:$PORTV 用户=$USERNAME 服务端=$SERVERVER pg_dump=$DUMP_MAJOR 业务表=$NTABLES 行数=$TOTAL 预检时间=$NOWV"
+echo "库名=$DBNAME 实例=${HOSTV:-unix}:$PORTV 用户=$USERNAME 服务端=$SRV_MAJOR pg_dump=$DUMP_MAJOR 业务表=$NTABLES 行数=$TOTAL 预检时间=$NOWV"

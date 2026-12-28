@@ -41,7 +41,7 @@
 - **代码基线**：远端 `main` 提交与待发布版本一致；CI 三 job（backend / frontend / migrate-smoke）全绿。本地等价门禁 `bash scripts/ci-local.sh`，判据：后端 `pytest tests -q` 不低于 390 passed（6 skipped 为需真机 S3 的联调用例）、前端 `npm test` 与 `npm run build` 通过、退出码 0。
 - **镜像可构建**：`docker compose build` 成功；记录本次四个镜像的 tag（回滚时按 tag 回退）。
 - **镜像可得**：发布机能访问 `docker.io` 与 `ghcr.io`（或已配 registry 加速镜像 / 本机已缓存所需镜像）。判据：首跑脚本 S1 会在 build 之前逐个 `docker image inspect` / `docker pull` 并打印结论；`docker compose build` 报 `DeadlineExceeded` / `failed to resolve source metadata` 基本都是这一条没过。
-- **pgstac tag 已锁版本**：compose 当前为 `latest`，生产必须换成已评审的具体小版本，且该 tag 与本次迁移兼容。 **状态（2026-12-10）：经确认暂保持 `latest`，等版本评审后再锁；生产发布前本条必须转绿，`PROD=1` 跑 `deploy/w9-first-run.sh` 会在此阻断。**
+- **pgstac tag 已锁版本**：compose 当前为 `latest`，生产必须换成已评审的具体小版本，且该 tag 与本次迁移兼容。 **状态（2026-12-10）：经确认暂保持 `latest`，等版本评审后再锁；生产发布前本条必须转绿，`PROD=1` 跑 `deploy/w9-first-run.sh` 会在此阻断。** 补充实测（2026-12-28）：`latest` 当前拉到的引擎是 **PostgreSQL 17.12（Debian 17.12-1.pgdg13+1）**，容器内 `pg_dump` 同为 17.12；镜像 tag 不锁，引擎版本就会随上游漂移，备份客户端版本必须跟着实际引擎走。
 - **变量齐备**：`deploy/env.prod.example` 列出的每一项都有真实值，且已确认**注入方式生效**（见注意事项 1，`--env-file` 对当前 compose 无效）。
 - **存储落点已定**：`backend/config/storage.yaml` 里 route 与三档映射已按本次部署形态填好（dev/file：三个卷目录；生产/object：RGW endpoint + 三档桶名）。判据：`python -m app.tools.storage_check` 打印的「生效映射」与部署形态一致，每档来源标签为 `config` 或预期覆盖的 `env:XXX`。
 - **网络与域名**：对外 `PUBLIC_BASE_URL`（https）确定；8010/4183 只经前置反代暴露；5432/6379 不对外。
@@ -163,7 +163,7 @@ crontab -e   # 粘贴 deploy/healthcheck.crontab，改路径与告警地址
 | 采集通道 | `POST /harvest/dispatch/run` 或等 beat 300s 一轮；`GET /harvest/dispatch/status` | `active_sources = ["usgs","gbif","esa"]`，健康度可查，失败分类有值 |
 | 存储链路 | 触发一次采集后查三档落点：file 看 `/data/hot` 下对象文件，object 看桶内对象；再 `GET /api/...` 下载链接 | 对象落对应档、下载链接取 `PUBLIC_BASE_URL` 前缀且可访问 |
 | 巡检 | `bash deploy/healthcheck.sh` | `RESULT: PASS`，exit 0（12 项） |
-| 备份演练（业务库） | `bash backend/scripts/backup/backup_restore_drill.sh "<dsn>"` | 输出 `RESULT: PASS —— 备份前/恢复后行数一致`（破坏性口径，见 §6） |
+| 备份演练（业务库） | `bash backend/scripts/backup/backup_restore_drill.sh "<dsn>"`（发布机宿主无客户端，进 `db` 容器跑，见 §11.2.1） | 输出 `RESULT: PASS —— 备份前/恢复后行数一致`（破坏性口径，见 §6） |
 | 备份演练（存储三档） | `bash scripts/backup_drill.sh`（`STORAGE_MODE=auto` 自动从运行中的 `api` 容器取流；没有 docker 时走宿主目录） | 输出 `[5/5] 演练通过`，exit 0，`DRILL-REPORT.txt` 落盘；`SKIP_PG=1` 只演练存储层 |
 | 压测（可选） | 检索：`python3 backend/scripts/loadtest.py --base-url http://localhost:8010 --search-requests 200 --search-concurrency 8`；下载：另加 `--api-key <gk_...> --dataset-id 1 --download-workers 16 --download-seconds 10` | 检索 `p95 < 1000ms` 且 `errors=0`；下载 `max_concurrent >= 10` 且 `errors=0`；末行 `RESULT: PASS`（口径限制见 `docs/W7-CONSOLE-PERF-BACKUP.md`） |
 
@@ -363,9 +363,14 @@ python3 backend/scripts/stac_external_search.py \
     --require-items --json-out var/stac-drill.json
 ```
 
-**11.2 备份演练（业务库）— 真实 PostgreSQL 16.2 上跑通灾难口径**
+**11.2 备份演练（业务库）— 沙箱 pgserver PostgreSQL 16.2 上跑通流程；发布机实测 17.12（破坏性口径仍未执行）**
 
-一次性空库（与用户数据无关）用 ORM 建 14 张业务表、写入 6 行样本后执行：
+> **口径订正（2026-12-28）**：本节原标题写作「真实 PostgreSQL 16.2 上跑通灾难口径」，容易被读成「发布机就是 16.2」。
+> 16.2 是**沙箱内置 pgserver** 自带的 PostgreSQL 版本，下面 14 张表的演练在沙箱完成，不是发布机口径；
+> 发布机实际是 **PostgreSQL 17.12（Debian 17.12-1.pgdg13+1）**。引擎版本不作为文档前提，一律以
+> `SELECT current_setting('server_version')` 或预检脚本输出为准（实测见 §11.2.1）。
+
+沙箱（pgserver 16.2，一次性空库）用 ORM 建 14 张业务表、写入 6 行样本后执行：
 
 - 备份：`pg_dump` 白名单 14 张表 → 27258 bytes，`业务表 DDL 14/14`；
 - 灾难：`DROP TABLE ... CASCADE` 后业务表剩 0（pgstac/扩展不受影响）；
@@ -373,11 +378,31 @@ python3 backend/scripts/stac_external_search.py \
 - 核对：`RESULT: PASS —— 备份前/恢复后行数一致（14 张业务表，共 6 行）`，exit 0。
 - 反向用例：对没有业务表的库执行 → `::error::public 无业务表（迁移未执行？）`，**exit 1**（守卫有效，不会把空备份当通过）。
 
-发布机上要跑的仍是**真实数据**的破坏性口径，只在低峰、独立实例执行：
+发布机上要跑的仍是**真实数据**的破坏性口径，只在低峰、独立实例执行。**发布机宿主没有 `psql` / `pg_dump`，必须进 db 容器跑**（实测见 §11.2.1）。
+
+**11.2.1 发布机实测（2026-12-28 09:15 UTC，库名 `geodata`）**
+
+| 项 | 实测值 | 来源 |
+| --- | --- | --- |
+| 服务端版本 | `17.12 (Debian 17.12-1.pgdg13+1)` | 预检脚本 `current_setting('server_version')` |
+| 连接实例 | `unix-socket`（容器内 socket） | 预检脚本 `host(inet_server_addr())` |
+| 连接用户 | `postgres` | 预检脚本 `current_user` |
+| 容器内 `pg_dump` | `17.12-1.pgdg13+1`（大版本 17，与服务端一致） | `pg_dump --version` |
+| 宿主侧客户端 | **无 `psql` / `pg_dump`** | 首跑 `backup_restore_drill.sh` 报 `line 37: psql: command not found`，**EXIT=127** |
+| 引擎镜像 | `ghcr.io/stac-utils/pgstac:latest`（tag 未锁，引擎版本随镜像漂移） | `docker-compose.yml` |
+
+两次首跑都**没有进到 `[3/5]` 的 DROP**（第一次在 `[1/5]` 第一条 `psql` 就缺客户端，第二次被预检门 2 拦下），业务表未被触碰。第 2 次预检报 `exit 4`（`pg_dump(17) 与服务端((Debian)`）是**预检脚本自身的解析 bug**（v3 用一次 `read` 拆 `server_version`，而 Debian 构建的版本串含空格），已修正为逐字段查询 + `split_part(...,' ',1)`，见 `backend/scripts/backup/backup_drill_preflight.sh`。
+
+发布机正确路径（客户端与服务端同版本，且不进宿主 PATH）：
 
 ```bash
-bash backend/scripts/backup/backup_restore_drill.sh "postgresql://postgres:***@localhost:5432/geodata"
+docker compose cp backend/scripts/backup/backup_drill_preflight.sh db:/tmp/pf.sh
+docker compose exec -u postgres -T db bash /tmp/pf.sh 'postgresql:///geodata?host=/var/run/postgresql' geodata
+docker compose cp backend/scripts/backup/backup_restore_drill.sh db:/tmp/drill.sh
+docker compose exec -u postgres -T db bash /tmp/drill.sh 'postgresql:///geodata?host=/var/run/postgresql'
 ```
+
+宿主侧直接跑的写法（`postgresql://postgres:***@localhost:5432/geodata`）只在宿主装了客户端时才成立；装 16.x 客户端对 17.12 服务端会被预检门 2 拦下（exit 4），必须装**与服务端同大版本**的客户端（本例 `postgresql-client-17`）。
 
 **11.3 备份演练（存储三档）— 新增 compose 命名卷取流模式**
 
@@ -434,7 +459,7 @@ python3 backend/scripts/loadtest.py --base-url http://localhost:8010 \
 **11.5 仍未在真机验证（不要当成已验证）**
 
 - 有真实采集数据后的 STAC 资产下载（`--require-items` 那一步）；
-- 发布机上的破坏性库演练（本次只在一次性空库上跑通流程）；
+- 发布机上的破坏性库演练：2026-12-28 首跑未进到 DROP（宿主无 `psql`/`pg_dump` → 127；预检 v3 版本串解析 bug → exit 4，已修），业务表未被触碰；**正演练与负向对照仍待在该机执行**，路径见 §11.2.1；
 - 真实命名卷上的 compose 取流（本次只有 docker 桩）；
 - 发布机网络/对象存储下的压测数字；
 - pg_dump 与 tar 产物的异机存档、crontab 装机与日志轮转。

@@ -8,14 +8,33 @@
 # schema 里创建自己的辅助函数（如 pgstac_admin_owns），--schema=public 全量 dump
 # 会把它们带进备份、恢复时与现存函数冲突；灾难口径只删业务表，备份恢复同口径。
 #
-# 用法（需可用的 Postgres 与 psql/pg_dump）：
+# 用法（需可用的 Postgres 客户端 psql/pg_dump，且与服务端同大版本）：
 #   scripts/backup/backup_restore_drill.sh postgresql://user:pass@host:5432/geodata
+# 宿主没有客户端时在库容器内跑（发布机实测宿主无 psql/pg_dump）：
+#   docker compose cp backend/scripts/backup/backup_restore_drill.sh db:/tmp/drill.sh
+#   docker compose exec -u postgres -T db bash /tmp/drill.sh 'postgresql:///geodata?host=/var/run/postgresql'
 #
 # 判定：业务表「备份前 vs 恢复后」行数逐一相等且 DDL 全部重建 => exit 0（PASS）；
 #       任何一步失败 => exit 1（FAIL），供 CI 门禁。
 set -euo pipefail
 
 DSN="${1:?用法: backup_restore_drill.sh <postgresql:// DSN>}"
+
+# 前置检查：客户端缺失时给出处置，而不是到 [1/5] 的首个 psql 调用才以 127 中止
+missing=0
+for c in psql pg_dump; do
+  if ! command -v "$c" >/dev/null 2>&1; then
+    echo "::error::$c 不在 PATH（本脚本需要与服务端同大版本的 psql 与 pg_dump）"
+    missing=1
+  fi
+done
+if [ "$missing" -ne 0 ]; then
+  echo "  宿主缺客户端时，在数据库容器内执行："
+  echo "    docker compose cp backend/scripts/backup/backup_restore_drill.sh db:/tmp/drill.sh"
+  echo "    docker compose exec -u postgres -T db bash /tmp/drill.sh 'postgresql:///geodata?host=/var/run/postgresql'"
+  exit 1
+fi
+
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
