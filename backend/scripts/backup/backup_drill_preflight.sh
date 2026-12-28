@@ -1,19 +1,32 @@
 #!/usr/bin/env bash
 # 备份恢复演练【只读预检】——不做任何写操作，不 DROP、不建表。
-# 用途：破坏性演练前核对「打对了库、版本匹配、有业务数据、处于低峰、无 CASCADE 连带损失」。
+# 用途：破坏性演练前核对「客户端可用、打对了库、版本匹配、有业务数据、处于低峰、无 CASCADE 连带损失」。
 #
 # 用法：
 #   bash backend/scripts/backup/backup_drill_preflight.sh "<PG_DSN>" <期望的库名>
-# 退出码：0 通过；2 连接失败/参数缺失；3 库名不符；4 pg_dump 版本不符；5 无业务数据；6 有活跃写入；7 存在 CASCADE 连带对象
+# 退出码：0 通过；2 客户端/连接不可用；3 库名不符；4 pg_dump 版本不符；5 无业务数据；6 有活跃写入；7 存在 CASCADE 连带对象
 set -uo pipefail
 
 DSN="${1:?用法: backup_drill_preflight.sh <postgresql:// DSN> <期望库名>}"
 EXPECT_DB="${2:?用法: backup_drill_preflight.sh <postgresql:// DSN> <期望库名>}"
 
+# 门 0：客户端必须可用。缺 psql 时演练脚本会在 [1/5] 以 127 中止（此时空 DSN 那条负向仍报 exit 1，
+# 但那只证明参数校验有效，不证明备份可恢复），必须先修环境再谈演练。
+for c in psql pg_dump; do
+  if ! command -v "$c" >/dev/null 2>&1; then
+    echo "::error::$c 不在 PATH —— 演练脚本无法执行（会以 exit 127 中止），先修运行环境"
+    echo "  装与服务端同大版本的客户端（Debian/Ubuntu 例）：apt-get install -y postgresql-client-16"
+    echo "  或直接在数据库容器里跑："
+    echo "    docker compose cp backend/scripts/backup/backup_restore_drill.sh db:/tmp/drill.sh"
+    echo "    docker compose exec -u postgres -T db bash /tmp/drill.sh 'postgresql:///geodata?host=/var/run/postgresql'"
+    exit 2
+  fi
+done
+
 mask() { printf '%s' "$1" | sed -E 's#(://[^:/@]+):[^@]*@#\1:***@#'; }
 echo "目标 DSN: $(mask "$DSN")"
 
-psql "$DSN" -tAc "SELECT 1" >/dev/null 2>&1 || { echo "::error::连不上目标库"; exit 2; }
+psql "$DSN" -tAc "SELECT 1" >/dev/null 2>&1 || { echo "::error::连不上目标库（psql 已就位，检查 DSN/网络/口令/权限）"; exit 2; }
 
 read -r DBNAME USERNAME HOSTV PORTV SERVERVER NOWV < <(
   psql "$DSN" -tAc "SELECT current_database(), current_user, coalesce(host(inet_server_addr()),'unix-socket'),
